@@ -28,6 +28,7 @@ struct job_result run_job(const char* command) {
         close(fds[1]);
         return res;
     } else if (pid == 0) {
+        setpgid(0, 0);
         if (dup2(fds[1], STDOUT_FILENO) == -1 || dup2(fds[1], STDERR_FILENO) == -1) {
             perror("dup2");
             _exit(127);
@@ -113,27 +114,4 @@ void result_to_string(const struct job_result* res, char* buf, size_t size) {
 
     snprintf(buf, size, "ERROR");
 }
-
-
-
-int main(int argc, char* argv[]) {  
-    if (argc <= 1) return 0;
-
-    const char* command = argv[1];
-    struct job_result res = run_job(command);
-
-    fwrite(res.output, 1, res.output_len, stdout);
-
-    char buf[100];
-    result_to_string(&res, buf, sizeof buf);
-    printf("%s\n", buf);
-    
-
-    return 0;
-}
-
-
-
-
-
 
