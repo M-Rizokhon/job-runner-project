@@ -43,7 +43,7 @@ struct server_job {
 static struct server_job jobs[MAX_JOBS];
 static size_t job_count = 0;
 
-/* All explicit changes to a job's state go through this function. */
+// All explicit changes to a job's state go through this function. 
 static void set_state(struct server_job *job, enum server_job_state state)
 {
     /* Phase 2 can add journal recording here. */
@@ -305,7 +305,7 @@ static int handle_submit(int fd, char *rest)
 
     int length = snprintf(job->id, sizeof job->id,
                           "T%ld-%zu",
-                          (long)getpid(), job_count + 1);
+                          TEAM_NUMBER, job_count + 1);
 
     if (length < 0 || (size_t)length >= sizeof job->id) {
         reply(fd, "4 ERR cannot generate job ID\n");

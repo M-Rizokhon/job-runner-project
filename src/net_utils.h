@@ -10,6 +10,7 @@ ssize_t read_line(int fd, char* buf, size_t maxlen);
 int connect_to(const char* host, int port);
 int parse_long(const char* s, long* out);
 #define MAX_WORKER_K 1024
+#define TEAM_NUMBER 5
 
 #endif
 
