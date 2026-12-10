@@ -1,8 +1,10 @@
 #include "net_utils.h"
+#include <stdlib.h>
 #include <errno.h>
 #include <sys/socket.h>
-
-
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
 
 /*
  * send_all - send exactly len bytes on a connected socket.
@@ -146,3 +148,53 @@ ssize_t read_line(int fd, char *buf, size_t maxlen)
 }
 
 
+
+
+
+
+
+
+
+int connect_to(const char* host, int port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == -1) return -1;
+
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
+        close(fd);
+        errno = EINVAL;
+        return -1;
+    }
+
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof addr) == -1) {
+        int saved = errno;      // close() may overwrite errno
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+
+    return fd;
+}
+
+
+
+
+
+
+
+
+int parse_long(const char* s, long* out) {
+    char* end;
+    errno = 0;
+    long val = strtol(s, &end, 10);
+
+    if (end == s) return -1;     // no digits
+    if (*end != '\0') return -1;   // trailing junk (e.g. "123abc")
+    if (errno == ERANGE) return -1;    // out of range for long
+
+    *out = val;
+    return 0;
+}
