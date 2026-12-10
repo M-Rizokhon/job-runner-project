@@ -8,14 +8,16 @@
 #include <limits.h>
 #include "net_utils.h"
 #include "job.h"
+#include "scheduler/scheduler.h"
+#include <poll.h>
+#include <signal.h>
 
 
 
 #define SERVER_LINE_SIZE 4096
 #define MAX_JOBS 128
 
-static int worker_fd = -1;
-static int worker_k = 0;
+static struct scheduler_worker workers[MAX_WORKERS];
 
 enum server_job_state {
     STATE_NEW,
@@ -30,6 +32,8 @@ enum server_job_state {
 
 struct server_job {
     char id[64];
+    int worker_index;
+    time_t arrival_time;
     long timeout;
     int priority;
     char command[SERVER_LINE_SIZE];
@@ -83,8 +87,25 @@ static void set_state(struct server_job *job, enum server_job_state state)
     snprintf(job->status, sizeof job->status, "%s", text);
 }
 
-static void receive_result(struct server_job *job)
+static void disconnect_worker(int index)
 {
+    int fd = workers[index].socket_fd;
+    close(fd);
+    scheduler_remove_worker(workers, MAX_WORKERS, fd);
+    for (size_t i = 0; i < job_count; i++) {
+        if (jobs[i].state == STATE_RUNNING && jobs[i].worker_index == index) {
+            jobs[i].worker_index = -1;
+            jobs[i].output_len = 0;
+            jobs[i].result_num = 0;
+            set_state(&jobs[i], STATE_QUEUED);
+        }
+    }
+}
+
+static void receive_result(int index)
+{
+    int worker_fd = workers[index].socket_fd;
+    struct server_job *job = NULL;
     char header[SERVER_LINE_SIZE];
     ssize_t n = read_line(worker_fd, header, sizeof header);
 
@@ -130,8 +151,14 @@ static void receive_result(struct server_job *job)
         }
     }
 
-    if (strcmp(fields[0], "RESULT") != 0 ||
-        strcmp(fields[1], job->id) != 0) {
+    for (size_t i = 0; i < job_count; i++) {
+        if (jobs[i].state == STATE_RUNNING && jobs[i].worker_index == index &&
+            strcmp(fields[1], jobs[i].id) == 0) {
+            job = &jobs[i];
+            break;
+        }
+    }
+    if (strcmp(fields[0], "RESULT") != 0 || job == NULL) {
         goto bad_result;
     }
 
@@ -182,6 +209,8 @@ static void receive_result(struct server_job *job)
     job->result_num = (int)num;
     job->output_len = length;
     set_state(job, final_state);
+    job->worker_index = -1;
+    scheduler_job_finished(&workers[index]);
 
     printf("job %s finished: %s\n", job->id, job->status);
     fwrite(job->output, 1, job->output_len, stdout);
@@ -189,66 +218,42 @@ static void receive_result(struct server_job *job)
     return;
 
 bad_result:
-    fprintf(stderr, "server: malformed RESULT for job %s\n", job->id);
-
+    fprintf(stderr, "server: malformed RESULT\n");
 lost_worker:
-    /* Discard malformed streams rather than treating a body as a header. */
-    close(worker_fd);
-    worker_fd = -1;
-    worker_k = 0;
-
-    job->output_len = 0;
-    job->result_num = 0;
-    set_state(job, STATE_QUEUED);
-
-    fprintf(stderr,
-            "server: job %s returned to QUEUED; worker disconnected\n",
-            job->id);
+    disconnect_worker(index);
 }
 
-static void dispatch_job(struct server_job *job)
+static void dispatch_pending(void)
 {
-    if (worker_fd == -1) {
-        printf("server: job %s queued: no worker connected\n", job->id);
-        return;
+    for (;;) {
+        int w = scheduler_pick_worker(workers, MAX_WORKERS);
+        if (w < 0) return;
+        struct scheduler_job pending[MAX_JOBS];
+        for (size_t i = 0; i < job_count; i++) {
+            pending[i].queued = jobs[i].state == STATE_QUEUED;
+            pending[i].priority = jobs[i].priority;
+            pending[i].arrival_time = jobs[i].arrival_time;
+        }
+        int j = scheduler_pick_fifo(pending, job_count);
+        if (j < 0) return;
+        struct server_job *job = &jobs[j];
+        char message[SERVER_LINE_SIZE];
+        int length = snprintf(message, sizeof message, "RUN %s %ld %s\n",
+                              job->id, job->timeout, job->command);
+        if (length < 0 || (size_t)length >= sizeof message) {
+            set_state(job, STATE_ERROR);
+            continue;
+        }
+        if (send_all(workers[w].socket_fd, message, (size_t)length) == -1) {
+            disconnect_worker(w);
+            continue;
+        }
+        scheduler_job_started(&workers[w]);
+        job->worker_index = w;
+        set_state(job, STATE_RUNNING);
+        printf("server: job %s dispatched to worker %d\n", job->id, w);
     }
-
-    char message[SERVER_LINE_SIZE];
-
-    int length = snprintf(message, sizeof message,
-                          "RUN %s %ld %s\n",
-                          job->id, job->timeout, job->command);
-
-    if (length < 0 || (size_t)length >= sizeof message) {
-        fprintf(stderr,
-                "server: job %s remains queued: RUN line too long\n",
-                job->id);
-        return;
-    }
-
-    if (send_all(worker_fd, message, (size_t)length) == -1) {
-        /* Report errno before close() can change it. */
-        perror("server: sending RUN");
-
-        close(worker_fd);
-        worker_fd = -1;
-        worker_k = 0;
-
-        fprintf(stderr,
-                "server: worker disconnected; job %s remains queued\n",
-                job->id);
-        return;
-    }
-
-    /* Only mark it RUNNING after the complete message was sent. */
-    set_state(job, STATE_RUNNING);
-
-    printf("server: job %s dispatched\n", job->id);
-
-    /* This milestone blocks here until the worker sends its result. */
-    receive_result(job);
 }
-
 
 static int reply(int fd, const char* s) {
     return send_all(fd, s, strlen(s));
@@ -305,13 +310,15 @@ static int handle_submit(int fd, char *rest)
 
     int length = snprintf(job->id, sizeof job->id,
                           "T%ld-%zu",
-                          TEAM_NUMBER, job_count + 1);
+                          (long)TEAM_NUMBER, job_count + 1);
 
     if (length < 0 || (size_t)length >= sizeof job->id) {
         reply(fd, "4 ERR cannot generate job ID\n");
         return 0;
     }
 
+    job->worker_index = -1;
+    job->arrival_time = time(NULL);
     job->timeout = timeout;
     job->priority = (int)priority;
 
@@ -339,7 +346,7 @@ static int handle_submit(int fd, char *rest)
      * The job has already been accepted. Dispatch it even if the client
      * disconnected before receiving its acknowledgment.
      */
-    dispatch_job(job);
+    /* Main loop dispatches queued jobs. */
 
     return 0;
 }
@@ -386,14 +393,11 @@ static int handle_connection(int fd) {
             return 0;
         }
 
-        if (worker_fd != -1) {
-            close(worker_fd);
+        if (scheduler_add_worker(workers, MAX_WORKERS, fd, (int)k) < 0) {
+            reply(fd, "4 ERR worker table full\n");
+            return 0;
         }
-
-        worker_fd = fd;
-        worker_k = (int)k;
-
-        printf("server: worker connected, K=%d\n", worker_k);
+        printf("server: worker connected, K=%ld\n", k);
 
         return 1;
     } else if (strcmp(line, "SUBMIT") == 0) {
@@ -479,23 +483,32 @@ int main(int argc, char* argv[]) {
 
     printf("server: listening on port %d\n", port);
 
-    // the first simple version: queue
+    signal(SIGPIPE, SIG_IGN);
+    scheduler_init_workers(workers, MAX_WORKERS);
     while (1) {
-        // accept a client
-        int client_fd = accept(server_fd, NULL, NULL);
-
-        if (client_fd == -1) {
-            if (errno == EINTR || errno == ECONNABORTED)
-                continue;                    // harmless, just try again
-            perror("accept");
-            sleep(1);                        // e.g. EMFILE: don't spin at full speed
-            continue;
-        }   
-
-        int kept = handle_connection(client_fd);
-
-        if (!kept) {
-            close(client_fd);
+        dispatch_pending();
+        struct pollfd fds[MAX_WORKERS + 1];
+        fds[0] = (struct pollfd){.fd = server_fd, .events = POLLIN};
+        for (int i = 0; i < MAX_WORKERS; i++) {
+            fds[i + 1] = (struct pollfd){
+                .fd = workers[i].connected ? workers[i].socket_fd : -1,
+                .events = POLLIN
+            };
+        }
+        if (poll(fds, MAX_WORKERS + 1, -1) < 0) {
+            if (errno == EINTR) continue;
+            perror("poll");
+            break;
+        }
+        for (int i = 0; i < MAX_WORKERS; i++) {
+            if (fds[i + 1].revents & POLLIN)
+                receive_result(i);
+            else if (fds[i + 1].revents & (POLLHUP | POLLERR | POLLNVAL))
+                disconnect_worker(i);
+        }
+        if (fds[0].revents & POLLIN) {
+            int fd = accept(server_fd, NULL, NULL);
+            if (fd >= 0 && !handle_connection(fd)) close(fd);
         }
     }
 
