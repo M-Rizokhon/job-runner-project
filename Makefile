@@ -4,8 +4,8 @@ CFLAGS ?= -std=c11 -Wall -Wextra -Wpedantic
 .PHONY: all test clean
 all: server worker client
 
-server: src/server.c src/net_utils.c src/net_utils.h src/config.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) src/server.c src/net_utils.c $(LDFLAGS) $(LDLIBS) -o $@
+server: src/server.c src/jobs.c src/jobs.h src/net_utils.c src/net_utils.h src/config.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) src/server.c src/jobs.c src/net_utils.c $(LDFLAGS) $(LDLIBS) -o $@
 
 worker: src/worker.c src/runner.c src/runner.h src/net_utils.c src/net_utils.h src/config.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) src/worker.c src/runner.c src/net_utils.c $(LDFLAGS) $(LDLIBS) -o $@
