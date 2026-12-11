@@ -25,6 +25,15 @@ class ServerResultsTest(unittest.TestCase):
              "-o", cls.server],
             check=True,
         )
+        for name, sources in (("client", ["client.c", "net_utils.c"]),
+                              ("worker", ["worker.c", "runner.c", "net_utils.c"])):
+            executable = str(Path(cls.build.name) / name)
+            subprocess.run(
+                ["cc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                 *(str(ROOT / "src" / source) for source in sources), "-o", executable],
+                check=True,
+            )
+            setattr(cls, name + "_executable", executable)
 
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="job-runner-server-")
@@ -260,6 +269,50 @@ class ServerResultsTest(unittest.TestCase):
             self.assertEqual(self.request(b"FETCH " + job_id),
                              (b"4 ERR output unavailable\n", b""))
             self.wait_for(self.stderr, b"cannot fetch out/" + job_id)
+
+    def test_real_client_and_worker_workflow(self):
+        def client(*arguments):
+            return subprocess.run(
+                [self.client_executable, "127.0.0.1", str(self.port), *arguments],
+                capture_output=True, timeout=3,
+            )
+
+        submitted = client("submit", "echo queued", "10")
+        self.assertEqual(submitted.returncode, 0, submitted.stderr)
+        queued_id = submitted.stdout.strip().decode()
+        status = client("status", queued_id)
+        self.assertEqual(status.stdout, f"{queued_id} QUEUED\n".encode())
+        fetched = client("fetch", queued_id)
+        self.assertEqual((fetched.returncode, fetched.stdout, fetched.stderr),
+                         (1, b"", b"NOT FINISHED\n"))
+
+        worker_log = tempfile.TemporaryFile()
+        self.addCleanup(worker_log.close)
+        process = subprocess.Popen(
+            [self.worker_executable, "127.0.0.1", str(self.port)],
+            cwd=self.directory.name, stdout=worker_log, stderr=worker_log,
+        )
+        def stop_worker():
+            if process.poll() is None:
+                process.terminate()
+            process.wait(timeout=3)
+        self.addCleanup(stop_worker)
+        self.wait_for(self.stdout, b"worker connected, K=1\n")
+
+        for command, expected_status, output in (
+                ("echo hello", "DONE 0", b"hello\n"),
+                (r"printf 'a\000b\n'", "DONE 0", b"a\x00b\n"),
+                ("exit 7", "DONE 7", b""),
+                ("kill -KILL $$", "KILLED SIGNAL 9", b"")):
+            submitted = client("submit", command, "10")
+            self.assertEqual(submitted.returncode, 0, submitted.stderr)
+            job_id = submitted.stdout.strip()
+            self.wait_for(self.stdout, b"job " + job_id + b" finished: " + expected_status.encode())
+            status = client("status", job_id.decode())
+            self.assertEqual((status.returncode, status.stdout, status.stderr),
+                             (0, job_id + b" " + expected_status.encode() + b"\n", b""))
+            fetched = client("fetch", job_id.decode())
+            self.assertEqual((fetched.returncode, fetched.stdout, fetched.stderr), (0, output, b""))
 
 
 if __name__ == "__main__":

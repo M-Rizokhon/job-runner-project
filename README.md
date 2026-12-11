@@ -1,2 +1,120 @@
-Job Runner project from Operating Systems course. 
-Currently in development. 
+# Job Runner
+
+A C job runner for the Operating Systems course. The client submits commands,
+the server tracks jobs and stores output, and the worker executes commands.
+
+Build with `make`. Executables are created in the project root. The Makefile
+links `jobs.c` into the server only; the worker uses `runner.c` for execution.
+`test_job` is the standalone command-execution demo (`make test_job`).
+
+Run in separate terminals, starting the server and worker first:
+
+```sh
+./server 5000
+./worker 127.0.0.1 5000
+./client 127.0.0.1 5000 submit "echo hello" 10
+./client 127.0.0.1 5000 status T5-1
+./client 127.0.0.1 5000 fetch T5-1
+```
+
+The existing team number is **5**, configured in `src/config.h`, so the first ID
+is `T5-1`. `TEAM_NUMBER` can also be overridden at compile time. `connect_to`
+currently accepts numeric IPv4 addresses.
+
+The server creates `out/` in its working directory. Completed output lives in
+`out/<id>`, including empty output files. It writes and syncs a temporary file,
+renames it, and syncs the output directory before recording a terminal state.
+FETCH streams the recorded byte count from the file. Missing, nonregular, or
+wrong-sized files produce `4 ERR output unavailable` and a server error log.
+A read error after the header closes the connection, so the client detects a
+truncated body. FETCH treats CANCELLED as finished, with its captured output;
+a future cancellation handler must save even an empty file before finishing.
+CANCEL currently replies `4 ERR not implemented`.
+
+The client writes successful submit/status text to stdout. FETCH writes only
+output bytes, with no extra newline. Errors go to stderr. Exit codes:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Success (submission accepted, status obtained, or output fetched) |
+| 1 | NOT FINISHED or ALREADY FINISHED |
+| 2 | UNKNOWN job ID |
+| 3 | Cannot connect |
+| 4 | Usage, protocol, transport, or file error |
+
+Submission success does not imply successful command execution; check STATUS.
+
+## Job records and transitions
+
+`src/jobs.h` / `src/jobs.c` contain the server table. Each job is allocated
+separately, and a growable array stores pointers, so an existing `Job *` stays
+valid until `jobs_destroy`. Records hold the command, timeout, priority,
+assignment, submission/start/finish timestamps, result number, killed reason,
+and output length. They do not hold output bytes or a stored status string.
+`status_text` is the single formatter for server status replies and logs.
+
+There are exactly five states: QUEUED, RUNNING, DONE, KILLED, CANCELLED. KILLED
+has TIMEOUT or SIGNAL as its reason. All state and associated transition
+metadata changes go through `set_state`, which returns 0 on success and -1
+(with errno) without changing the job on failure. It accepts `JobStateData`
+for assignment, result number/reason, and output length. Legal transitions:
+
+- Initial allocation to QUEUED.
+- QUEUED to RUNNING or CANCELLED.
+- RUNNING to QUEUED, DONE, KILLED, or CANCELLED.
+- Terminal states never change, including repeated terminal updates.
+
+RUNNING to QUEUED clears the worker assignment, start time, and output length.
+Worker ERROR results are logged and requeued rather than adding a sixth state.
+Worker loss, invalid results, and output-save failures also leave jobs queued.
+
+`create_job` validates the command, timeout, and priority and issues monotonically
+increasing `T<TEAM_NUMBER>-<n>` IDs. `find_job` checks the exact team prefix,
+canonical positive decimal sequence, and uint64 overflow before scanning the
+table. Invalid or never-issued IDs return NULL. Leading-zero IDs are invalid.
+
+## Limits and planned journal format
+
+`MAX_COMMAND` is **2048 bytes**, excluding its NUL terminator. Commands cannot
+contain CR or LF. SUBMIT rejects larger commands with `4 ERR command too long`.
+The 4096-byte protocol buffer allows 4095 wire bytes including newline. A full
+command plus the largest ID and timeout fits both RUN and journal records.
+Output is capped at 65536 bytes; excess execution output is drained and dropped.
+
+Serialization produces these single-line records, always newline terminated:
+
+```text
+SUBMIT <id> <timeout> <priority> <command...>
+STATE <id> <state> <reason> <number> <worker> <output_len> <submitted> <started> <finished>
+```
+
+`serialize_job` produces the SUBMIT record: the command is last and its spaces
+and quotes are preserved. `serialize_state` produces the STATE record. State is
+one of the five uppercase names; reason is NONE, TIMEOUT, or SIGNAL; worker is
+-1 when unassigned. Times are epoch seconds, with 0 for a time not yet set.
+Both serializers reject insufficient buffers and records exceeding 4095 bytes.
+
+**Journal writing and restart recovery are not implemented yet.** Part 2 must
+replay records and restore the highest issued counter (including jobs no longer
+retained) through `jobs_restore_counter` before accepting submissions. The
+counter cannot decrease or wrap. The journal append belongs in `set_state`
+before any job fields change. Currently the table/counter are lost on restart,
+although output files remain; start fresh test runs in a separate directory.
+`out/` and `jobs.log` are ignored by Git.
+
+The server still has one worker and blocks while each command runs. K and
+priority are recorded but do not schedule parallel work. Queued jobs are not
+automatically dispatched when a worker arrives. Timeout enforcement, actual
+cancellation, concurrent clients, scheduling, and recovery belong to later phases.
+
+## Tests
+
+```sh
+make test
+```
+
+`test_jobs` tests the table without networking: pointer stability through growth,
+IDs/overflow, timestamps, state guards, status formatting, and serialization.
+Python integration tests use temporary working directories and local sockets.
+They cover raw protocol failures, file-backed output and write failures, client
+exit codes and binary framing, and a real client/server/worker workflow.
