@@ -30,7 +30,7 @@ static void disconnect_worker(void)
 
 static void requeue(Job *job, const char *reason)
 {
-    if (job->state == JOB_RUNNING && set_state(job, JOB_QUEUED, NULL) == -1) {
+    if (job->state == JOB_STATE_RUNNING && set_state(job, JOB_STATE_QUEUED, NULL) == -1) {
         perror("server: requeueing job");
         return;
     }
@@ -70,7 +70,14 @@ static int write_output(const Job *job, const void *output, size_t length)
         errno = saved;
         return -1;
     }
-    return 0;
+    /* Sync the directory entry as well as the file's contents. */
+    int directory = open("out", O_RDONLY);
+    if (directory == -1) return -1;
+    int synced = fsync(directory);
+    int sync_error = errno;
+    if (close(directory) == -1 && synced == 0) return -1;
+    errno = sync_error;
+    return synced;
 
 failed:;
     int saved = errno;
@@ -121,18 +128,18 @@ static void receive_result(Job *job)
     JobStateData result = { .worker_id = -1, .number = (int)number,
                            .output_len = (size_t)body_length };
     if (strcmp(fields[2], "DONE") == 0 && number <= 255) {
-        state = JOB_DONE;
+        state = JOB_STATE_DONE;
     } else if (strcmp(fields[2], "TIMEOUT") == 0 && number == 0) {
-        state = JOB_KILLED;
+        state = JOB_STATE_KILLED;
         result.reason = KILL_TIMEOUT;
     } else if (strcmp(fields[2], "SIGNAL") == 0 && number > 0) {
-        state = JOB_KILLED;
+        state = JOB_STATE_KILLED;
         result.reason = KILL_SIGNAL;
     } else if (strcmp(fields[2], "CANCELLED") == 0 && number == 0) {
-        state = JOB_CANCELLED;
+        state = JOB_STATE_CANCELLED;
     } else if (strcmp(fields[2], "ERROR") == 0 && number == 0) {
         /* Internal worker failures are retryable, not a sixth job state. */
-        state = JOB_QUEUED;
+        state = JOB_STATE_QUEUED;
     } else {
         goto bad_result;
     }
@@ -146,7 +153,7 @@ static void receive_result(Job *job)
             goto lost_worker;
         }
     }
-    if (state == JOB_QUEUED) {
+    if (state == JOB_STATE_QUEUED) {
         requeue(job, "worker reported ERROR");
         return;
     }
@@ -198,7 +205,7 @@ static void dispatch_job(Job *job)
         return;
     }
     JobStateData assignment = { .worker_id = worker_fd };
-    if (set_state(job, JOB_RUNNING, &assignment) == -1) {
+    if (set_state(job, JOB_STATE_RUNNING, &assignment) == -1) {
         perror("server: assigning worker");
         disconnect_worker();
         return;

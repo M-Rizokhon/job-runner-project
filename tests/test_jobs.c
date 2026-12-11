@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -47,46 +48,46 @@ int main(void)
     JobStateData running = { .worker_id = 7 };
     JobStateData done = { .worker_id = -1, .number = 7, .output_len = 5 };
     Job before = *first;
-    assert(set_state(first, JOB_DONE, &done) == -1);
+    assert(set_state(first, JOB_STATE_DONE, &done) == -1);
     assert(memcmp(first, &before, sizeof before) == 0);
-    assert(set_state(first, JOB_RUNNING, &running) == 0);
+    assert(set_state(first, JOB_STATE_RUNNING, &running) == 0);
     assert(first->worker_id == 7 && first->started >= first->submitted);
     show(first, "RUNNING");
-    assert(set_state(first, JOB_QUEUED, NULL) == 0);
+    assert(set_state(first, JOB_STATE_QUEUED, NULL) == 0);
     assert(first->worker_id == -1 && first->started == 0);
-    assert(set_state(first, JOB_RUNNING, &running) == 0);
-    assert(set_state(first, JOB_DONE, &done) == 0);
+    assert(set_state(first, JOB_STATE_RUNNING, &running) == 0);
+    assert(set_state(first, JOB_STATE_DONE, &done) == 0);
     assert(first->output_len == 5 && first->finished >= first->started);
     show(first, "DONE 7");
     before = *first;
-    assert(set_state(first, JOB_QUEUED, NULL) == -1 && errno == EALREADY);
+    assert(set_state(first, JOB_STATE_QUEUED, NULL) == -1 && errno == EALREADY);
     assert(memcmp(first, &before, sizeof before) == 0);
 
     Job *timeout = jobs.items[1];
     JobStateData killed = { .worker_id = -1, .reason = KILL_TIMEOUT };
-    assert(set_state(timeout, JOB_RUNNING, &running) == 0);
-    assert(set_state(timeout, JOB_KILLED, &killed) == 0);
+    assert(set_state(timeout, JOB_STATE_RUNNING, &running) == 0);
+    assert(set_state(timeout, JOB_STATE_KILLED, &killed) == 0);
     show(timeout, "KILLED TIMEOUT");
-    assert(set_state(timeout, JOB_DONE, &done) == -1);
+    assert(set_state(timeout, JOB_STATE_DONE, &done) == -1);
 
     Job *signal = jobs.items[2];
     killed.reason = KILL_SIGNAL;
     killed.number = 9;
-    assert(set_state(signal, JOB_RUNNING, &running) == 0);
-    assert(set_state(signal, JOB_KILLED, &killed) == 0);
+    assert(set_state(signal, JOB_STATE_RUNNING, &running) == 0);
+    assert(set_state(signal, JOB_STATE_KILLED, &killed) == 0);
     show(signal, "KILLED SIGNAL 9");
 
     Job *cancelled = jobs.items[3];
-    assert(set_state(cancelled, JOB_CANCELLED, NULL) == 0);
+    assert(set_state(cancelled, JOB_STATE_CANCELLED, NULL) == 0);
     assert(job_finished(cancelled));
     show(cancelled, "CANCELLED");
-    assert(set_state(cancelled, JOB_RUNNING, &running) == -1);
+    assert(set_state(cancelled, JOB_STATE_RUNNING, &running) == -1);
 
     Job *invalid = jobs.items[4];
-    assert(set_state(invalid, JOB_RUNNING, &running) == 0);
+    assert(set_state(invalid, JOB_STATE_RUNNING, &running) == 0);
     before = *invalid;
     killed.number = 0;
-    assert(set_state(invalid, JOB_KILLED, &killed) == -1);
+    assert(set_state(invalid, JOB_STATE_KILLED, &killed) == -1);
     assert(memcmp(invalid, &before, sizeof before) == 0);
 
     char command[MAX_COMMAND + 2];
@@ -124,6 +125,18 @@ int main(void)
     assert(find_job(&jobs, id) == NULL);
     assert(jobs_restore_counter(&jobs, UINT64_MAX) == 0);
     assert(create_job(&jobs, "true", 1, 0) == NULL && errno == EOVERFLOW);
+    jobs_destroy(&jobs);
+
+    /* Largest ID/timeout and maximum command still fit both wire formats. */
+    jobs_init(&jobs);
+    assert(jobs_restore_counter(&jobs, UINT64_MAX - 1) == 0);
+    command[MAX_COMMAND] = '\0';
+    maximum = create_job(&jobs, command, LONG_MAX, 9);
+    assert(maximum && find_job(&jobs, maximum->id) == maximum);
+    assert(serialize_job(maximum, line, sizeof line) > 0);
+    length = snprintf(line, sizeof line, "RUN %s %ld %s\n",
+                      maximum->id, maximum->timeout, maximum->command);
+    assert(length > 0 && length < PROTOCOL_LINE_SIZE);
     jobs_destroy(&jobs);
     puts("jobs tests passed");
     return 0;

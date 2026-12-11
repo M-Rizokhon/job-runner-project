@@ -5,6 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Reserve ample prefix space for IDs, numeric fields, and journal metadata. */
+_Static_assert(MAX_COMMAND + 256 < PROTOCOL_LINE_SIZE,
+               "commands must fit RUN and submission journal lines");
+
 void jobs_init(Jobs *jobs)
 {
     *jobs = (Jobs){0};
@@ -29,8 +33,8 @@ int jobs_restore_counter(Jobs *jobs, uint64_t last_issued)
 
 int job_finished(const Job *job)
 {
-    return job != NULL && (job->state == JOB_DONE ||
-           job->state == JOB_KILLED || job->state == JOB_CANCELLED);
+    return job != NULL && (job->state == JOB_STATE_DONE ||
+           job->state == JOB_STATE_KILLED || job->state == JOB_STATE_CANCELLED);
 }
 
 int set_state(Job *job, JobState state, const JobStateData *data)
@@ -48,29 +52,29 @@ int set_state(Job *job, JobState state, const JobStateData *data)
     }
 
     int initial = job->state == 0;
-    int legal = (initial && state == JOB_QUEUED) ||
-        (job->state == JOB_QUEUED &&
-         (state == JOB_RUNNING || state == JOB_CANCELLED)) ||
-        (job->state == JOB_RUNNING &&
-         (state == JOB_QUEUED || state == JOB_DONE ||
-          state == JOB_KILLED || state == JOB_CANCELLED));
+    int legal = (initial && state == JOB_STATE_QUEUED) ||
+        (job->state == JOB_STATE_QUEUED &&
+         (state == JOB_STATE_RUNNING || state == JOB_STATE_CANCELLED)) ||
+        (job->state == JOB_STATE_RUNNING &&
+         (state == JOB_STATE_QUEUED || state == JOB_STATE_DONE ||
+          state == JOB_STATE_KILLED || state == JOB_STATE_CANCELLED));
 
     if (!legal || value.output_len > JOB_OUTPUT_MAX ||
-        (state != JOB_RUNNING && value.worker_id != -1) ||
-        (state == JOB_RUNNING && value.worker_id < 0) ||
-        ((state == JOB_QUEUED || state == JOB_RUNNING) && value.output_len != 0)) {
+        (state != JOB_STATE_RUNNING && value.worker_id != -1) ||
+        (state == JOB_STATE_RUNNING && value.worker_id < 0) ||
+        ((state == JOB_STATE_QUEUED || state == JOB_STATE_RUNNING) && value.output_len != 0)) {
         errno = EINVAL;
         return -1;
     }
 
     int valid_result;
-    if (state == JOB_KILLED) {
+    if (state == JOB_STATE_KILLED) {
         valid_result = (value.reason == KILL_TIMEOUT && value.number == 0) ||
                        (value.reason == KILL_SIGNAL && value.number > 0);
     } else {
         valid_result = value.reason == KILL_NONE &&
-            (state == JOB_DONE ? value.number >= 0 && value.number <= 255
-                               : value.number == 0);
+            (state == JOB_STATE_DONE ? value.number >= 0 && value.number <= 255
+                                     : value.number == 0);
     }
     if (!valid_result) {
         errno = EINVAL;
@@ -90,10 +94,10 @@ int set_state(Job *job, JobState state, const JobStateData *data)
     job->worker_id = value.worker_id;
     job->output_len = value.output_len;
     if (initial) job->submitted = now;
-    if (state == JOB_RUNNING) job->started = now;
-    if (state == JOB_QUEUED) job->started = 0;
-    job->finished = (state == JOB_DONE || state == JOB_KILLED ||
-                     state == JOB_CANCELLED) ? now : 0;
+    if (state == JOB_STATE_RUNNING) job->started = now;
+    if (state == JOB_STATE_QUEUED) job->started = 0;
+    job->finished = (state == JOB_STATE_DONE || state == JOB_STATE_KILLED ||
+                     state == JOB_STATE_CANCELLED) ? now : 0;
     return 0;
 }
 
@@ -144,7 +148,7 @@ Job *create_job(Jobs *jobs, const char *command, long timeout, int priority)
     memcpy(job->command, command, length + 1);
     job->timeout = timeout;
     job->priority = priority;
-    if (set_state(job, JOB_QUEUED, NULL) == -1) {
+    if (set_state(job, JOB_STATE_QUEUED, NULL) == -1) {
         free(job);
         return NULL;
     }
@@ -189,11 +193,11 @@ static int checked_length(int n, size_t size)
 static const char *state_name(JobState state)
 {
     switch (state) {
-    case JOB_QUEUED: return "QUEUED";
-    case JOB_RUNNING: return "RUNNING";
-    case JOB_DONE: return "DONE";
-    case JOB_KILLED: return "KILLED";
-    case JOB_CANCELLED: return "CANCELLED";
+    case JOB_STATE_QUEUED: return "QUEUED";
+    case JOB_STATE_RUNNING: return "RUNNING";
+    case JOB_STATE_DONE: return "DONE";
+    case JOB_STATE_KILLED: return "KILLED";
+    case JOB_STATE_CANCELLED: return "CANCELLED";
     }
     return NULL;
 }
@@ -205,13 +209,13 @@ int status_text(const Job *job, char *buf, size_t size)
         return -1;
     }
     int n;
-    if (job->state == JOB_DONE) {
+    if (job->state == JOB_STATE_DONE) {
         n = snprintf(buf, size, "%s DONE %d", job->id, job->number);
-    } else if (job->state == JOB_KILLED && job->reason == KILL_SIGNAL) {
+    } else if (job->state == JOB_STATE_KILLED && job->reason == KILL_SIGNAL) {
         n = snprintf(buf, size, "%s KILLED SIGNAL %d", job->id, job->number);
-    } else if (job->state == JOB_KILLED && job->reason == KILL_TIMEOUT) {
+    } else if (job->state == JOB_STATE_KILLED && job->reason == KILL_TIMEOUT) {
         n = snprintf(buf, size, "%s KILLED TIMEOUT", job->id);
-    } else if (job->state == JOB_KILLED) {
+    } else if (job->state == JOB_STATE_KILLED) {
         errno = EINVAL;
         return -1;
     } else {

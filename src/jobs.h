@@ -7,7 +7,11 @@
 #include "config.h"
 
 typedef enum {
-    JOB_QUEUED = 1, JOB_RUNNING, JOB_DONE, JOB_KILLED, JOB_CANCELLED
+    JOB_STATE_QUEUED = 1,
+    JOB_STATE_RUNNING,
+    JOB_STATE_DONE,
+    JOB_STATE_KILLED,
+    JOB_STATE_CANCELLED
 } JobState;
 
 typedef enum { KILL_NONE, KILL_TIMEOUT, KILL_SIGNAL } KillReason;
