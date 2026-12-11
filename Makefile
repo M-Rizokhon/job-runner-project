@@ -16,7 +16,11 @@ client: src/client.c src/net_utils.c src/net_utils.h src/config.h
 test_job: src/test_job.c src/runner.c src/runner.h src/config.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) src/test_job.c src/runner.c $(LDFLAGS) $(LDLIBS) -o $@
 
-test: all
+test_jobs: tests/test_jobs.c src/jobs.c src/jobs.h src/config.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test_jobs.c src/jobs.c $(LDFLAGS) $(LDLIBS) -o $@
+
+test: all test_jobs
+	./test_jobs
 	python3 -B -m unittest discover -s tests -v
 
 clean:
