@@ -1,0 +1,11 @@
+/out/
+/jobs.log
+/server
+/worker
+/client
+/test_job
+/test_jobs
+/src/server
+/src/worker
+/src/client
+__pycache__/

@@ -7,7 +7,7 @@
 #include <errno.h>
 #include <limits.h>
 #include "net_utils.h"
-#include "job.h"
+#include "config.h"
 
 
 
@@ -304,7 +304,7 @@ static int handle_submit(int fd, char *rest)
     struct server_job *job = &jobs[job_count];
 
     int length = snprintf(job->id, sizeof job->id,
-                          "T%ld-%zu",
+                          "T%d-%zu",
                           TEAM_NUMBER, job_count + 1);
 
     if (length < 0 || (size_t)length >= sizeof job->id) {

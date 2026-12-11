@@ -1,9 +1,9 @@
-#ifndef JOB_H
-#define JOB_H
+#ifndef RUNNER_H
+#define RUNNER_H
 
 #include <stddef.h>
 
-#define JOB_OUTPUT_MAX 65536
+#include "config.h"
 
 enum job_kind { JOB_DONE, JOB_KILLED_TIMEOUT, JOB_KILLED_SIGNAL, JOB_CANCELLED, JOB_ERROR };
 
