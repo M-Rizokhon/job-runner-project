@@ -67,19 +67,19 @@ class ClientTest(unittest.TestCase):
                 self.assertEqual(result.stdout, body)
                 self.assertEqual(result.stderr, b"")
 
-    def test_fetch_errors_only_use_stderr_and_preserve_spec_codes(self):
-        for code, text in ((1, b"NOT FINISHED"), (2, b"UNKNOWN"),
+    def test_fetch_reply_routing_and_spec_codes(self):
+        for code, text in ((1, b"T5-1 NOT FINISHED"), (2, b"T5-99 UNKNOWN"),
                            (4, b"ERR output unavailable")):
             result, _ = self.scripted(str(code).encode() + b" " + text + b"\n")
             self.assertEqual(result.returncode, code)
-            self.assertEqual(result.stdout, b"")
-            self.assertEqual(result.stderr, text + b"\n")
+            self.assertEqual(result.stdout, text + b"\n" if code == 2 else b"")
+            self.assertEqual(result.stderr, b"" if code == 2 else text + b"\n")
 
     def test_bad_fetch_headers_and_truncated_bodies_are_protocol_errors(self):
         cases = [b"", b"0 OUTPUT 3\n", b"0 OUTPUT 3\nab", b"0 OUTPUT -1\n",
                  b"0 OUTPUT 65537\n", b"0 OUTPUT 999999999999999999999999\n",
                  b"0 OUTPUT \n", b"0 OUTPUT 1 extra\n", b"0 WRONG 0\n",
-                 b"9 UNKNOWN\n", b"no code\n", b"0 OUTPUT 0\x00hidden\n",
+                 b"9 UNKNOWN\n", b"3 cannot connect\n", b"no code\n", b"0 OUTPUT 0\x00hidden\n",
                  b"0 OUTPUT 0", b"x" * 4096 + b"\n"]
         for response in cases:
             with self.subTest(response=response[:60]):
@@ -97,9 +97,25 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(request, b"STATUS T5-1\n")
         self.assertEqual((result.returncode, result.stdout, result.stderr),
                          (0, b"T5-1 KILLED SIGNAL 9\n", b""))
-        result, _ = self.scripted(b"1 ALREADY FINISHED\n", "cancel")
+        result, _ = self.scripted(b"1 T5-1 ALREADY FINISHED\n", "cancel")
         self.assertEqual((result.returncode, result.stdout, result.stderr),
-                         (1, b"", b"ALREADY FINISHED\n"))
+                         (1, b"T5-1 ALREADY FINISHED\n", b""))
+
+    def test_ordinary_reply_codes_one_and_two_use_stdout(self):
+        for code, text, action in ((1, b"T5-1 ALREADY FINISHED", "cancel"),
+                                   (2, b"T5-99 UNKNOWN", "status")):
+            result, _ = self.scripted(str(code).encode() + b" " + text + b"\n", action)
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (code, text + b"\n", b""))
+        result, _ = self.scripted(b"4 ERR bad id\n", "status")
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (4, b"", b"ERR bad id\n"))
+
+    def test_code_three_is_not_a_server_reply(self):
+        result, _ = self.scripted(b"3 cannot connect\n", "status")
+        self.assertEqual(result.returncode, 4)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(b"malformed reply", result.stderr)
 
     def test_cannot_connect_uses_exact_message_and_code_three(self):
         # Reserve a port without listening, so connect must fail.

@@ -54,6 +54,7 @@ int job_finished(const Job *job);
 int set_state(Job *job, JobState state, const JobStateData *data);
 /* These return characters written (excluding NUL), or -1 with errno set. */
 int status_text(const Job *job, char *buf, size_t size);
+/* Journal record text excludes the newline; journal_append owns that delimiter. */
 int serialize_job(const Job *job, char *buf, size_t size);
 int serialize_state(const Job *job, char *buf, size_t size);
 

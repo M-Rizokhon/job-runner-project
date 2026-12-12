@@ -18,8 +18,11 @@ Run in separate terminals, starting the server and worker first:
 ```
 
 The existing team number is **5**, configured in `src/config.h`, so the first ID
-is `T5-1`. `TEAM_NUMBER` can also be overridden at compile time. `connect_to`
-currently accepts numeric IPv4 addresses.
+is `T5-1`; 12 in the spec is an example, not a configuration change.
+`TEAM_NUMBER` can also be overridden at compile time, for example with
+`make -B CPPFLAGS='-DTEAM_NUMBER=12' all test_jobs`. This forces a rebuild so
+an older binary cannot retain the previous team number. `connect_to` currently
+accepts numeric IPv4 addresses.
 
 The server creates `out/` in its working directory. Completed output lives in
 `out/<id>`, including empty output files. It writes and syncs a temporary file,
@@ -31,8 +34,13 @@ truncated body. FETCH treats CANCELLED as finished, with its captured output;
 a future cancellation handler must save even an empty file before finishing.
 CANCEL currently replies `4 ERR not implemented`.
 
-The client writes successful submit/status text to stdout. FETCH writes only
-output bytes, with no extra newline. Errors go to stderr. Exit codes:
+The client writes ordinary reply text with codes 0, 1, and 2 to stdout; code 4
+goes to stderr. UNKNOWN includes the requested ID (`T5-99 UNKNOWN`), as does
+the future code-1 cancel reply (`T5-1 ALREADY FINISHED`). Successful FETCH writes
+only output bytes, with no extra newline. Its code-1 NOT FINISHED reply is the
+exception: `<id> NOT FINISHED` goes to stderr and stdout stays empty. FETCH's
+code-2 UNKNOWN still goes to stdout. Local errors, including cannot-connect,
+go to stderr. Exit codes:
 
 | Code | Meaning |
 | --- | --- |
@@ -72,6 +80,10 @@ Worker loss, invalid results, and output-save failures also leave jobs queued.
 increasing `T<TEAM_NUMBER>-<n>` IDs. `find_job` checks the exact team prefix,
 canonical positive decimal sequence, and uint64 overflow before scanning the
 table. Invalid or never-issued IDs return NULL. Leading-zero IDs are invalid.
+STATUS/FETCH requests must supply exactly one ID, or receive `4 ERR bad request`.
+Before lookup, the server rejects IDs over 63 bytes or outside ASCII letters,
+digits, and hyphens with `4 ERR bad id`. Other unissued IDs receive an ID-bearing
+UNKNOWN reply, so oversized or unsafe text is never echoed unchecked.
 
 ## Limits and planned journal format
 
@@ -81,7 +93,7 @@ The 4096-byte protocol buffer allows 4095 wire bytes including newline. A full
 command plus the largest ID and timeout fits both RUN and journal records.
 Output is capped at 65536 bytes; excess execution output is drained and dropped.
 
-Serialization produces these single-line records, always newline terminated:
+Serialization produces these record strings without a trailing newline:
 
 ```text
 SUBMIT <id> <timeout> <priority> <command...>
@@ -93,12 +105,18 @@ and quotes are preserved. `serialize_state` produces the STATE record. State is
 one of the five uppercase names; reason is NONE, TIMEOUT, or SIGNAL; worker is
 -1 when unassigned. Times are epoch seconds, with 0 for a time not yet set.
 Both serializers reject insufficient buffers and records exceeding 4095 bytes.
+The future `journal_append` owns the newline delimiter; it must not receive an
+already newline-terminated record.
 
 **Journal writing and restart recovery are not implemented yet.** Part 2 must
 replay records and restore the highest issued counter (including jobs no longer
 retained) through `jobs_restore_counter` before accepting submissions. The
-counter cannot decrease or wrap. The journal append belongs in `set_state`
-before any job fields change. Currently the table/counter are lost on restart,
+counter cannot decrease or wrap. `set_state` prepares a proposed job copy with
+the new state, result fields, assignment, and timestamps before committing it.
+Part 2 must serialize that copy and append it successfully before replacing the
+real job, so failed journaling changes nothing in memory. Initial creation must
+record SUBMIT before STATE, and replay must not append records again.
+Currently the table/counter are lost on restart,
 although output files remain; start fresh test runs in a separate directory.
 `out/` and `jobs.log` are ignored by Git.
 

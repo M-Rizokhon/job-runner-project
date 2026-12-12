@@ -29,9 +29,11 @@ positive uint64 decimal n; the configured team is currently 5.
 0 <id> KILLED SIGNAL <signal>\n
 0 <id> CANCELLED\n
 0 OUTPUT <len>\n                 # FETCH: followed by exactly len bytes
-1 NOT FINISHED\n
-1 ALREADY FINISHED\n             # reserved for future cancellation
-2 UNKNOWN\n
+1 <id> NOT FINISHED\n
+1 <id> ALREADY FINISHED\n        # reserved for future cancellation
+2 <id> UNKNOWN\n
+4 ERR bad request\n
+4 ERR bad id\n
 4 ERR <message>\n
 ```
 
@@ -42,7 +44,17 @@ CANCEL currently returns `4 ERR not implemented`.
 
 The client exits with the reply code; cannot-connect is local code 3 and
 usage/protocol/transport errors use 4. Successful line replies go to stdout;
-error text goes to stderr. Successful FETCH prints only raw output bytes.
+ordinary line replies with codes 1 and 2 also print their text to stdout.
+Code 4 prints to stderr. FETCH's code-1 NOT FINISHED reply is the exception:
+it prints `<id> NOT FINISHED` to stderr and leaves stdout empty. FETCH UNKNOWN
+(code 2) prints `<id> UNKNOWN` to stdout. Successful FETCH prints only raw
+output bytes. Code 3 is local-only and is not a valid server reply.
+
+STATUS and FETCH require exactly one nonempty ID argument. Missing or extra
+arguments return `4 ERR bad request`. IDs longer than 63 bytes or containing
+characters other than ASCII letters, digits, and hyphens return `4 ERR bad id`.
+Safe, bounded IDs that were never issued (including wrong-team or overflowing
+sequences) return `2 <id> UNKNOWN`. These restrictions bound echoed text.
 
 ## Worker to server
 

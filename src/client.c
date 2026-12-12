@@ -32,7 +32,8 @@ static int receive_header(int fd, char *line, size_t size, int *code, char **tex
     long value;
     if (line[0] == '\0' || **text == '\0' ||
         strspn(line, "0123456789") != strlen(line) ||
-        parse_long(line, &value) == -1 || value < 0 || value > 4) goto malformed;
+        parse_long(line, &value) == -1 || value < 0 || value > 4 || value == 3)
+        goto malformed; /* Code 3 is local-only: cannot connect. */
     *code = (int)value;
     return 0;
 
@@ -46,7 +47,7 @@ static int read_reply(int fd)
     char line[PROTOCOL_LINE_SIZE], *text;
     int code;
     if (receive_header(fd, line, sizeof line, &code, &text) == -1) return CLIENT_ERROR;
-    FILE *destination = code == 0 ? stdout : stderr;
+    FILE *destination = code == 4 ? stderr : stdout;
     if (fprintf(destination, "%s\n", text) < 0 || fflush(destination) == EOF) {
         perror("client: writing reply");
         return CLIENT_ERROR;
@@ -60,7 +61,12 @@ static int read_fetch(int fd)
     int code;
     if (receive_header(fd, line, sizeof line, &code, &text) == -1) return CLIENT_ERROR;
     if (code != 0) {
-        fprintf(stderr, "%s\n", text);
+        /* Only FETCH's NOT FINISHED reply overrides ordinary code-1 routing. */
+        FILE *destination = (code == 1 || code == 4) ? stderr : stdout;
+        if (fprintf(destination, "%s\n", text) < 0 || fflush(destination) == EOF) {
+            perror("client: writing reply");
+            return CLIENT_ERROR;
+        }
         return code;
     }
     long length;

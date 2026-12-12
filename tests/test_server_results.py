@@ -204,14 +204,77 @@ class ServerResultsTest(unittest.TestCase):
         job_id = header.rstrip().split()[1]
         self.assertEqual(self.request(b"STATUS " + job_id),
                          (b"0 " + job_id + b" QUEUED\n", b""))
-        self.assertEqual(self.request(b"FETCH " + job_id), (b"1 NOT FINISHED\n", b""))
+        self.assertEqual(self.request(b"FETCH " + job_id),
+                         (b"1 " + job_id + b" NOT FINISHED\n", b""))
         prefix = job_id.split(b"-")[0] + b"-"
         for bad in (b"garbage", prefix, prefix + b"9999999999999999999999",
-                    b"T999-1", b"../out", prefix + b"01"):
-            self.assertEqual(self.request(b"STATUS " + bad), (b"2 UNKNOWN\n", b""))
-            self.assertEqual(self.request(b"FETCH " + bad), (b"2 UNKNOWN\n", b""))
+                    b"T999-1", prefix + b"01", b"x" * 63):
+            self.assertEqual(self.request(b"STATUS " + bad),
+                             (b"2 " + bad + b" UNKNOWN\n", b""))
+            self.assertEqual(self.request(b"FETCH " + bad),
+                             (b"2 " + bad + b" UNKNOWN\n", b""))
         self.assertEqual(self.request(b"CANCEL " + job_id),
                          (b"4 ERR not implemented\n", b""))
+
+    def test_status_and_fetch_reject_bad_request_arity(self):
+        for word in (b"STATUS", b"FETCH"):
+            for suffix in (b"", b" ", b" T5-1 extra", b" T5-1 ",
+                           b"  T5-1", b" T5-1\textra"):
+                with self.subTest(request=word + suffix):
+                    self.assertEqual(self.request(word + suffix),
+                                     (b"4 ERR bad request\n", b""))
+
+    def test_status_and_fetch_reject_unsafe_or_oversized_ids(self):
+        for word in (b"STATUS", b"FETCH"):
+            for bad in (b"x" * 64, b"x" * 1000, b"../out", b"T5-1\x1b", b"T5-1\xff"):
+                with self.subTest(word=word, id=bad[:70]):
+                    self.assertEqual(self.request(word + b" " + bad),
+                                     (b"4 ERR bad id\n", b""))
+
+    def test_unknown_id_cli_output_matches_spec(self):
+        for action in ("status", "fetch"):
+            result = subprocess.run(
+                [self.client_executable, "127.0.0.1", str(self.port), action, "T5-99"],
+                capture_output=True, timeout=3,
+            )
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (2, b"T5-99 UNKNOWN\n", b""))
+
+    def test_team_twelve_override_matches_unknown_id_spec_example(self):
+        with tempfile.TemporaryDirectory(prefix="job-runner-team12-") as directory:
+            executable = str(Path(directory) / "server")
+            subprocess.run(
+                ["cc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                 "-DTEAM_NUMBER=12", str(ROOT / "src/server.c"),
+                 str(ROOT / "src/jobs.c"), str(ROOT / "src/net_utils.c"),
+                 "-o", executable], check=True,
+            )
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+            with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+                process = subprocess.Popen([executable, str(port)], cwd=directory,
+                                           stdout=stdout, stderr=stderr)
+                try:
+                    deadline = time.monotonic() + 3
+                    while b"server: listening on port" not in self.contents(stdout):
+                        if process.poll() is not None or time.monotonic() >= deadline:
+                            self.fail(f"Team-12 server failed: {self.contents(stderr)!r}")
+                        time.sleep(0.01)
+                    for action in ("status", "fetch"):
+                        result = subprocess.run(
+                            [self.client_executable, "127.0.0.1", str(port),
+                             action, "T12-99999"], capture_output=True, timeout=3,
+                        )
+                        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                         (2, b"T12-99999 UNKNOWN\n", b""))
+                    with socket.create_connection(("127.0.0.1", port), timeout=3) as client:
+                        client.sendall(b"SUBMIT 1 0 true\n")
+                        self.assertEqual(self.read_line(client), b"0 T12-1\n")
+                finally:
+                    if process.poll() is None:
+                        process.terminate()
+                    process.wait(timeout=3)
 
     def test_command_limit_validation_and_table_growth(self):
         response, _ = self.request(b"SUBMIT 5 0 " + b"x" * 2048)
@@ -236,7 +299,8 @@ class ServerResultsTest(unittest.TestCase):
         self.wait_for(self.stderr, b"job " + job_id + b" returned to QUEUED")
         self.assertEqual(self.request(b"STATUS " + job_id),
                          (b"0 " + job_id + b" QUEUED\n", b""))
-        self.assertEqual(self.request(b"FETCH " + job_id), (b"1 NOT FINISHED\n", b""))
+        self.assertEqual(self.request(b"FETCH " + job_id),
+                         (b"1 " + job_id + b" NOT FINISHED\n", b""))
         self.assertFalse((Path(self.directory.name) / "out" / job_id.decode()).exists())
         next_id = self.submit(worker)
         worker.sendall(b"RESULT " + next_id + b" DONE 0 0\n")
@@ -252,7 +316,8 @@ class ServerResultsTest(unittest.TestCase):
         self.wait_for(self.stderr, b"output could not be saved")
         self.assertEqual(self.request(b"STATUS " + job_id),
                          (b"0 " + job_id + b" QUEUED\n", b""))
-        self.assertEqual(self.request(b"FETCH " + job_id), (b"1 NOT FINISHED\n", b""))
+        self.assertEqual(self.request(b"FETCH " + job_id),
+                         (b"1 " + job_id + b" NOT FINISHED\n", b""))
         self.assertEqual(list(path.parent.glob(".*")), [])
 
     def test_missing_or_truncated_output_returns_error_before_header(self):
@@ -284,7 +349,7 @@ class ServerResultsTest(unittest.TestCase):
         self.assertEqual(status.stdout, f"{queued_id} QUEUED\n".encode())
         fetched = client("fetch", queued_id)
         self.assertEqual((fetched.returncode, fetched.stdout, fetched.stderr),
-                         (1, b"", b"NOT FINISHED\n"))
+                         (1, b"", f"{queued_id} NOT FINISHED\n".encode()))
 
         worker_log = tempfile.TemporaryFile()
         self.addCleanup(worker_log.close)
