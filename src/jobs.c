@@ -87,17 +87,22 @@ int set_state(Job *job, JobState state, const JobStateData *data)
         return -1;
     }
 
-    /* Future journal append belongs here, before any record is changed. */
-    job->state = state;
-    job->reason = value.reason;
-    job->number = value.number;
-    job->worker_id = value.worker_id;
-    job->output_len = value.output_len;
-    if (initial) job->submitted = now;
-    if (state == JOB_STATE_RUNNING) job->started = now;
-    if (state == JOB_STATE_QUEUED) job->started = 0;
-    job->finished = (state == JOB_STATE_DONE || state == JOB_STATE_KILLED ||
-                     state == JOB_STATE_CANCELLED) ? now : 0;
+    Job next = *job;
+    next.state = state;
+    next.reason = value.reason;
+    next.number = value.number;
+    next.worker_id = value.worker_id;
+    next.output_len = value.output_len;
+    if (initial) next.submitted = now;
+    if (state == JOB_STATE_RUNNING) next.started = now;
+    if (state == JOB_STATE_QUEUED) next.started = 0;
+    next.finished = (state == JOB_STATE_DONE || state == JOB_STATE_KILLED ||
+                    state == JOB_STATE_CANCELLED) ? now : 0;
+
+    /* Part 2: serialize next and append successfully before committing it.
+     * Initial creation needs its SUBMIT record first; replay must not append.
+     */
+    *job = next;
     return 0;
 }
 
@@ -224,7 +229,7 @@ int status_text(const Job *job, char *buf, size_t size)
     return checked_length(n, size);
 }
 
-/* Submission record: the command is the last, unsplit field. */
+/* Submission record without newline: command is the last, unsplit field. */
 int serialize_job(const Job *job, char *buf, size_t size)
 {
     if (job == NULL || buf == NULL || size == 0 ||
@@ -233,7 +238,7 @@ int serialize_job(const Job *job, char *buf, size_t size)
         errno = EINVAL;
         return -1;
     }
-    return checked_length(snprintf(buf, size, "SUBMIT %s %ld %d %s\n",
+    return checked_length(snprintf(buf, size, "SUBMIT %s %ld %d %s",
                           job->id, job->timeout, job->priority, job->command), size);
 }
 
@@ -246,7 +251,7 @@ int serialize_state(const Job *job, char *buf, size_t size)
     const char *reason = job->reason == KILL_TIMEOUT ? "TIMEOUT" :
                          job->reason == KILL_SIGNAL ? "SIGNAL" : "NONE";
     return checked_length(snprintf(buf, size,
-        "STATE %s %s %s %d %d %zu %" PRIdMAX " %" PRIdMAX " %" PRIdMAX "\n",
+        "STATE %s %s %s %d %d %zu %" PRIdMAX " %" PRIdMAX " %" PRIdMAX,
         job->id, state_name(job->state), reason, job->number, job->worker_id,
         job->output_len, (intmax_t)job->submitted, (intmax_t)job->started,
         (intmax_t)job->finished), size);

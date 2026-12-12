@@ -107,12 +107,15 @@ int main(void)
     char line[PROTOCOL_LINE_SIZE];
     int length = serialize_job(maximum, line, sizeof line);
     assert(length > MAX_COMMAND && length < PROTOCOL_LINE_SIZE);
-    assert(line[length - 1] == '\n' && strchr(line, '\n') == line + length - 1);
+    assert((size_t)length == strlen(line) && strchr(line, '\n') == NULL);
     assert(serialize_job(first, line, sizeof line) > 0);
-    assert(strstr(line, "10 3 printf 'hello world'\n"));
-    assert(serialize_state(signal, line, sizeof line) > 0);
+    assert(strstr(line, "10 3 printf 'hello world'"));
+    assert(strchr(line, '\n') == NULL);
+    length = serialize_state(signal, line, sizeof line);
+    assert(length > 0 && (size_t)length == strlen(line));
+    assert(strchr(line, '\n') == NULL);
     assert(strstr(line, " KILLED SIGNAL 9 -1 0 "));
-    fputs(line, stdout);
+    puts(line);
     assert(status_text(first, line, 2) == -1);
     assert(serialize_job(first, line, 2) == -1);
 
