@@ -4,7 +4,7 @@
 #include "net_utils.h"
 #include <unistd.h>
 #include <string.h>
-#include "job.h"
+#include "runner.h"
 
 /*
  * Parse the portion after "RUN ".
@@ -52,7 +52,8 @@ static int parse_run(char *rest, char **id,
         return -1;
     }
 
-    if ((*command)[0] == '\0') {
+    if ((*command)[0] == '\0' || strlen(*command) > MAX_COMMAND ||
+        strpbrk(*command, "\r\n") != NULL) {
         return -1;
     }
 
@@ -127,7 +128,7 @@ int main(int argc, char* argv[]) {
     printf("worker: connected to %s:%d, K=%d\n", host, port, k);
     
     
-    char line[4096];
+    char line[PROTOCOL_LINE_SIZE];
 
     for (;;) {
         ssize_t n = read_line(worker_fd, line, sizeof line);

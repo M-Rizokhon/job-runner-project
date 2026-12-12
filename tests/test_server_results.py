@@ -20,12 +20,24 @@ class ServerResultsTest(unittest.TestCase):
         cls.server = str(Path(cls.build.name) / "server")
         subprocess.run(
             ["cc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
-             str(ROOT / "src/server.c"), str(ROOT / "src/net_utils.c"),
+             str(ROOT / "src/server.c"), str(ROOT / "src/jobs.c"),
+             str(ROOT / "src/net_utils.c"),
              "-o", cls.server],
             check=True,
         )
+        for name, sources in (("client", ["client.c", "net_utils.c"]),
+                              ("worker", ["worker.c", "runner.c", "net_utils.c"])):
+            executable = str(Path(cls.build.name) / name)
+            subprocess.run(
+                ["cc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                 *(str(ROOT / "src" / source) for source in sources), "-o", executable],
+                check=True,
+            )
+            setattr(cls, name + "_executable", executable)
 
     def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="job-runner-server-")
+        self.addCleanup(self.directory.cleanup)
         self.stdout = tempfile.TemporaryFile()
         self.stderr = tempfile.TemporaryFile()
         self.addCleanup(self.stdout.close)
@@ -35,7 +47,7 @@ class ServerResultsTest(unittest.TestCase):
             self.port = probe.getsockname()[1]
         self.process = subprocess.Popen(
             [self.server, str(self.port)],
-            stdout=self.stdout, stderr=self.stderr,
+            stdout=self.stdout, stderr=self.stderr, cwd=self.directory.name,
         )
         self.addCleanup(self.stop_server)
         self.wait_for(self.stdout, b"server: listening on port")
@@ -96,6 +108,18 @@ class ServerResultsTest(unittest.TestCase):
                          b"RUN " + job_id + b" 5 printf test\n")
         return job_id
 
+    def request(self, line):
+        with self.connect() as client:
+            client.sendall(line + b"\n")
+            header = self.read_line(client)
+            body = bytearray()
+            while True:
+                chunk = client.recv(4096)
+                if not chunk:
+                    break
+                body.extend(chunk)
+            return header, bytes(body)
+
     def test_result_kinds_binary_output_and_worker_reuse(self):
         worker = self.worker()
         cases = [
@@ -104,7 +128,6 @@ class ServerResultsTest(unittest.TestCase):
             (b"TIMEOUT", 0, b"partial", b"KILLED TIMEOUT"),
             (b"SIGNAL", 9, b"", b"KILLED SIGNAL 9"),
             (b"CANCELLED", 0, b"", b"CANCELLED"),
-            (b"ERROR", 0, b"", b"ERROR"),
             (b"DONE", 0, bytes(range(256)) * 256, b"DONE 0"),
         ]
         for kind, num, body, status in cases:
@@ -115,6 +138,11 @@ class ServerResultsTest(unittest.TestCase):
                 worker.sendall(header + body)
                 expected = b"job " + job_id + b" finished: " + status + b"\n" + body
                 self.wait_for(self.stdout, expected)
+                self.assertEqual((Path(self.directory.name) / "out" / job_id.decode()).read_bytes(), body)
+                self.assertEqual(self.request(b"STATUS " + job_id),
+                                 (b"0 " + job_id + b" " + status + b"\n", b""))
+                self.assertEqual(self.request(b"FETCH " + job_id),
+                                 (f"0 OUTPUT {len(body)}\n".encode(), body))
         self.assertEqual(self.contents(self.stderr), b"")
 
     def test_malformed_results_disconnect_and_requeue_without_reading_body(self):
@@ -170,6 +198,121 @@ class ServerResultsTest(unittest.TestCase):
         next_id = self.submit(worker)
         worker.sendall(b"RESULT " + next_id + b" DONE 0 0\n")
         self.wait_for(self.stdout, b"job " + next_id + b" finished: DONE 0\n")
+
+    def test_queued_status_fetch_unknown_ids_and_cancel_stub(self):
+        header, _ = self.request(b"SUBMIT 5 0 echo hello")
+        job_id = header.rstrip().split()[1]
+        self.assertEqual(self.request(b"STATUS " + job_id),
+                         (b"0 " + job_id + b" QUEUED\n", b""))
+        self.assertEqual(self.request(b"FETCH " + job_id), (b"1 NOT FINISHED\n", b""))
+        prefix = job_id.split(b"-")[0] + b"-"
+        for bad in (b"garbage", prefix, prefix + b"9999999999999999999999",
+                    b"T999-1", b"../out", prefix + b"01"):
+            self.assertEqual(self.request(b"STATUS " + bad), (b"2 UNKNOWN\n", b""))
+            self.assertEqual(self.request(b"FETCH " + bad), (b"2 UNKNOWN\n", b""))
+        self.assertEqual(self.request(b"CANCEL " + job_id),
+                         (b"4 ERR not implemented\n", b""))
+
+    def test_command_limit_validation_and_table_growth(self):
+        response, _ = self.request(b"SUBMIT 5 0 " + b"x" * 2048)
+        first = response.rstrip().split()[1]
+        self.assertTrue(response.startswith(b"0 T"))
+        self.assertEqual(self.request(b"SUBMIT 5 0 " + b"x" * 2049),
+                         (b"4 ERR command too long\n", b""))
+        self.assertEqual(self.request(b"SUBMIT 5 0 echo\rhello"),
+                         (b"4 ERR bad SUBMIT\n", b""))
+        self.assertEqual(self.request(b"SUBMIT 5 0 echo\x00hidden"),
+                         (b"4 ERR malformed line\n", b""))
+        for _ in range(150):
+            response, _ = self.request(b"SUBMIT 1 0 true")
+            self.assertTrue(response.startswith(b"0 T"))
+        self.assertEqual(self.request(b"STATUS " + first),
+                         (b"0 " + first + b" QUEUED\n", b""))
+
+    def test_worker_error_requeues_without_a_sixth_state(self):
+        worker = self.worker()
+        job_id = self.submit(worker)
+        worker.sendall(b"RESULT " + job_id + b" ERROR 0 0\n")
+        self.wait_for(self.stderr, b"job " + job_id + b" returned to QUEUED")
+        self.assertEqual(self.request(b"STATUS " + job_id),
+                         (b"0 " + job_id + b" QUEUED\n", b""))
+        self.assertEqual(self.request(b"FETCH " + job_id), (b"1 NOT FINISHED\n", b""))
+        self.assertFalse((Path(self.directory.name) / "out" / job_id.decode()).exists())
+        next_id = self.submit(worker)
+        worker.sendall(b"RESULT " + next_id + b" DONE 0 0\n")
+        self.wait_for(self.stdout, b"job " + next_id + b" finished: DONE 0\n")
+
+    def test_output_write_failure_never_marks_finished(self):
+        worker = self.worker()
+        job_id = self.submit(worker)
+        # A directory at the destination forces the final rename to fail.
+        path = Path(self.directory.name) / "out" / job_id.decode()
+        path.mkdir()
+        worker.sendall(b"RESULT " + job_id + b" DONE 0 3\nabc")
+        self.wait_for(self.stderr, b"output could not be saved")
+        self.assertEqual(self.request(b"STATUS " + job_id),
+                         (b"0 " + job_id + b" QUEUED\n", b""))
+        self.assertEqual(self.request(b"FETCH " + job_id), (b"1 NOT FINISHED\n", b""))
+        self.assertEqual(list(path.parent.glob(".*")), [])
+
+    def test_missing_or_truncated_output_returns_error_before_header(self):
+        worker = self.worker()
+        for missing in (False, True):
+            job_id = self.submit(worker)
+            worker.sendall(b"RESULT " + job_id + b" DONE 0 3\nabc")
+            self.wait_for(self.stdout, b"job " + job_id + b" finished: DONE 0\n")
+            path = Path(self.directory.name) / "out" / job_id.decode()
+            if missing:
+                path.unlink()
+            else:
+                path.write_bytes(b"a")
+            self.assertEqual(self.request(b"FETCH " + job_id),
+                             (b"4 ERR output unavailable\n", b""))
+            self.wait_for(self.stderr, b"cannot fetch out/" + job_id)
+
+    def test_real_client_and_worker_workflow(self):
+        def client(*arguments):
+            return subprocess.run(
+                [self.client_executable, "127.0.0.1", str(self.port), *arguments],
+                capture_output=True, timeout=3,
+            )
+
+        submitted = client("submit", "echo queued", "10")
+        self.assertEqual(submitted.returncode, 0, submitted.stderr)
+        queued_id = submitted.stdout.strip().decode()
+        status = client("status", queued_id)
+        self.assertEqual(status.stdout, f"{queued_id} QUEUED\n".encode())
+        fetched = client("fetch", queued_id)
+        self.assertEqual((fetched.returncode, fetched.stdout, fetched.stderr),
+                         (1, b"", b"NOT FINISHED\n"))
+
+        worker_log = tempfile.TemporaryFile()
+        self.addCleanup(worker_log.close)
+        process = subprocess.Popen(
+            [self.worker_executable, "127.0.0.1", str(self.port)],
+            cwd=self.directory.name, stdout=worker_log, stderr=worker_log,
+        )
+        def stop_worker():
+            if process.poll() is None:
+                process.terminate()
+            process.wait(timeout=3)
+        self.addCleanup(stop_worker)
+        self.wait_for(self.stdout, b"worker connected, K=1\n")
+
+        for command, expected_status, output in (
+                ("echo hello", "DONE 0", b"hello\n"),
+                (r"printf 'a\000b\n'", "DONE 0", b"a\x00b\n"),
+                ("exit 7", "DONE 7", b""),
+                ("kill -KILL $$", "KILLED SIGNAL 9", b"")):
+            submitted = client("submit", command, "10")
+            self.assertEqual(submitted.returncode, 0, submitted.stderr)
+            job_id = submitted.stdout.strip()
+            self.wait_for(self.stdout, b"job " + job_id + b" finished: " + expected_status.encode())
+            status = client("status", job_id.decode())
+            self.assertEqual((status.returncode, status.stdout, status.stderr),
+                             (0, job_id + b" " + expected_status.encode() + b"\n", b""))
+            fetched = client("fetch", job_id.decode())
+            self.assertEqual((fetched.returncode, fetched.stdout, fetched.stderr), (0, output, b""))
 
 
 if __name__ == "__main__":
