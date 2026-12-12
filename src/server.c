@@ -256,11 +256,44 @@ static void handle_submit(int fd, char *rest)
     dispatch_job(job);
 }
 
+/* Check request arity and bound/sanitize IDs before lookup or echoing. */
+static int valid_id_argument(int fd, const char *id)
+{
+    if (id == NULL || id[0] == '\0' || strpbrk(id, " \t\r\n\v\f") != NULL) {
+        reply(fd, "4 ERR bad request\n");
+        return 0;
+    }
+    if (strlen(id) >= sizeof ((Job *)0)->id) {
+        reply(fd, "4 ERR bad id\n");
+        return 0;
+    }
+    for (const unsigned char *p = (const unsigned char *)id; *p != '\0'; p++) {
+        int safe = (*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+                   (*p >= '0' && *p <= '9') || *p == '-';
+        if (!safe) {
+            reply(fd, "4 ERR bad id\n");
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* id must come from a validated request or a stored job. */
+static int reply_id_message(int fd, int code, const char *id, const char *text)
+{
+    char response[128];
+    int n = snprintf(response, sizeof response, "%d %s %s\n", code, id, text);
+    if (n < 0 || (size_t)n >= sizeof response)
+        return reply(fd, "4 ERR response too long\n");
+    return reply(fd, response);
+}
+
 static void handle_status(int fd, const char *id)
 {
+    if (!valid_id_argument(fd, id)) return;
     Job *job = find_job(&jobs, id);
     if (job == NULL) {
-        reply(fd, "2 UNKNOWN\n");
+        reply_id_message(fd, 2, id, "UNKNOWN");
         return;
     }
     char status[128], response[144];
@@ -268,20 +301,25 @@ static void handle_status(int fd, const char *id)
         reply(fd, "4 ERR cannot format status\n");
         return;
     }
-    snprintf(response, sizeof response, "0 %s\n", status);
+    int n = snprintf(response, sizeof response, "0 %s\n", status);
+    if (n < 0 || (size_t)n >= sizeof response) {
+        reply(fd, "4 ERR response too long\n");
+        return;
+    }
     reply(fd, response);
 }
 
 static void handle_fetch(int fd, const char *id)
 {
+    if (!valid_id_argument(fd, id)) return;
     Job *job = find_job(&jobs, id);
     if (job == NULL) {
-        reply(fd, "2 UNKNOWN\n");
+        reply_id_message(fd, 2, id, "UNKNOWN");
         return;
     }
     /* CANCELLED is terminal and may have captured output, including zero bytes. */
     if (!job_finished(job)) {
-        reply(fd, "1 NOT FINISHED\n");
+        reply_id_message(fd, 1, job->id, "NOT FINISHED");
         return;
     }
     char path[128];
