@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+
+
 /* Reserve ample prefix space for IDs, numeric fields, and journal metadata. */
 _Static_assert(MAX_COMMAND + 256 < PROTOCOL_LINE_SIZE,
                "commands must fit RUN and submission journal lines");
