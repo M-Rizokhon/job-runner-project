@@ -17,6 +17,7 @@
 #include "jobs.h"
 #include "scheduler.h"
 #include "persistence.h"
+#include "journal.h"
 #include "resources.h"
 #include <sys/time.h>
 #include <time.h>
@@ -242,6 +243,8 @@ static int receive_result(int fd, int worker_id)
         flockfile(stdout);
         printf("job %s finished: %s\n", snapshot.id, strchr(status, ' ') + 1);
         fwrite(output, 1, (size_t)body_length, stdout);
+        /* Only the human log gets a separator; saved/FETCH bytes stay exact. */
+        if (body_length > 0 && output[body_length - 1] != '\n') putchar('\n');
         fflush(stdout);
         funlockfile(stdout);
     }
@@ -342,6 +345,7 @@ static void handle_submit(int fd, char *rest)
         reply(fd, "4 ERR cannot create job\n");
         return;
     }
+    printf("server: job %s accepted\n", job_id);
     char response[80];
     snprintf(response, sizeof response, "0 %s\n", job_id);
     if (reply(fd, response) == -1) perror("server: replying to submitter");
@@ -602,6 +606,8 @@ static void release_connection(Connection *connection)
 static void *connection_thread(void *argument)
 {
     Connection *connection = argument;
+    /* Log outside table_lock so a slow log sink does not hold up table readers. */
+    printf("server: client connected, fd=%d\n", connection->fd);
     handle_connection(connection->fd);
     release_connection(connection);
     return NULL;
@@ -707,6 +713,7 @@ cleanup:
     pthread_mutex_unlock(&table_lock);
     if (attributes_ready) pthread_attr_destroy(&attributes);
     scheduler_destroy(&scheduler);
+    persistence_close();
     jobs_destroy(&jobs);
     if (signal_pipe[0] != -1) close(signal_pipe[0]);
     if (signal_pipe[1] != -1) close(signal_pipe[1]);

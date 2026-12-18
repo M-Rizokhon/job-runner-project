@@ -172,6 +172,30 @@ class ServerResultsTest(unittest.TestCase):
             time.sleep(0.02)
         self.fail(f"Job did not finish: {job_id!r}")
 
+    def test_connection_and_accepted_job_have_event_logs(self):
+        worker = self.worker()
+        before = self.contents(self.stdout).count(b"server: client connected")
+        job_id = self.submit(worker)
+        self.wait_for(self.stdout, b"server: job " + job_id + b" accepted\n")
+        self.assertGreater(self.contents(self.stdout).count(b"server: client connected"), before)
+        worker.sendall(b"RESULT " + job_id + b" DONE 0 0\n")
+        self.wait_done(job_id)
+
+    def test_unterminated_binary_output_does_not_join_next_event_line(self):
+        worker = self.worker()
+        job_id = self.submit(worker)
+        body = b"raw\x00output"
+        worker.sendall(b"RESULT " + job_id + b" DONE 0 10\n" + body)
+        self.wait_done(job_id)
+        next_id = self.submit(worker)
+        self.wait_for(self.stdout, b"server: job " + next_id + b" dispatched")
+        logged = self.contents(self.stdout)
+        self.assertIn(body + b"\n", logged)
+        self.assertNotIn(body + b"server:", logged)
+        self.assertEqual(self.request(b"FETCH " + job_id), (b"0 OUTPUT 10\n", body))
+        worker.sendall(b"RESULT " + next_id + b" DONE 0 0\n")
+        self.wait_done(next_id)
+
     def test_k2_worker_runs_two_sleep3_jobs_in_parallel(self):
         worker = self.start_real_worker(2)
         started = time.monotonic()
@@ -606,9 +630,13 @@ class ServerResultsTest(unittest.TestCase):
         running = [job_id for job_id in ids
                    if self.request(b"STATUS " + job_id)[0].endswith(b" RUNNING\n")]
         self.assertEqual(len(running), 1)
-        # Simultaneous submits may start in any order, so allow 8 x 2 s for each job.
+        # The official 25-second deadline covers all eight jobs together.
+        deadline = started + 25
         for job_id in ids:
-            self.assertEqual(self.wait_done(job_id, 20), b"0 " + job_id + b" DONE 0\n")
+            remaining = deadline - time.monotonic()
+            self.assertGreater(remaining, 0)
+            self.assertEqual(self.wait_done(job_id, remaining), b"0 " + job_id + b" DONE 0\n")
+        self.assertLessEqual(time.monotonic() - started, 25)
         print(f"M1 acceptance: eight sleep-2 submits returned in {elapsed:.3f}s; RUNNING visible")
 
     def test_result_kinds_binary_output_and_worker_reuse(self):
