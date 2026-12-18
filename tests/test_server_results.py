@@ -1,6 +1,7 @@
 """Run with: python3 -B -m unittest discover -s tests -v."""
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import socket
 import subprocess
@@ -19,7 +20,7 @@ class ServerResultsTest(unittest.TestCase):
         cls.addClassCleanup(cls.build.cleanup)
         cls.server = str(Path(cls.build.name) / "server")
         subprocess.run(
-            ["cc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+            ["cc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-pthread",
              str(ROOT / "src/server.c"), str(ROOT / "src/jobs.c"),
              str(ROOT / "src/net_utils.c"),
              "-o", cls.server],
@@ -29,7 +30,7 @@ class ServerResultsTest(unittest.TestCase):
                               ("worker", ["worker.c", "runner.c", "net_utils.c"])):
             executable = str(Path(cls.build.name) / name)
             subprocess.run(
-                ["cc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                ["cc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-pthread",
                  *(str(ROOT / "src" / source) for source in sources), "-o", executable],
                 check=True,
             )
@@ -119,6 +120,51 @@ class ServerResultsTest(unittest.TestCase):
                     break
                 body.extend(chunk)
             return header, bytes(body)
+
+    def start_real_worker(self, capacity=1):
+        log = tempfile.TemporaryFile()
+        self.addCleanup(log.close)
+        process = subprocess.Popen(
+            [self.worker_executable, "127.0.0.1", str(self.port), str(capacity)],
+            cwd=self.directory.name, stdout=log, stderr=log,
+        )
+        def stop():
+            if process.poll() is None:
+                process.terminate()
+            process.wait(timeout=3)
+        self.addCleanup(stop)
+        self.wait_for(self.stdout, f"worker connected, K={capacity}\n".encode())
+        return process
+
+    def test_silent_connection_does_not_block_clients(self):
+        silent = self.connect()
+        started = time.monotonic()
+        response, _ = self.request(b"SUBMIT 5 0 true")
+        self.assertTrue(response.startswith(b"0 T"))
+        self.assertLess(time.monotonic() - started, 1)
+        silent.close()
+
+    def test_eight_clients_reply_promptly_and_running_status_is_visible(self):
+        self.start_real_worker()
+        def submit(_):
+            return subprocess.run(
+                [self.client_executable, "127.0.0.1", str(self.port),
+                 "submit", "sleep 2", "10"], capture_output=True, timeout=3,
+            )
+        started = time.monotonic()
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(submit, range(8)))
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 2)
+        for result in results:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        ids = [result.stdout.strip() for result in results]
+        self.assertEqual(len(set(ids)), 8)
+        running = [job_id for job_id in ids
+                   if self.request(b"STATUS " + job_id)[0].endswith(b" RUNNING\n")]
+        self.assertEqual(len(running), 1)
+        self.wait_for(self.stdout, b"job " + running[0] + b" finished: DONE 0")
+        print(f"M1 acceptance: eight sleep-2 submits returned in {elapsed:.3f}s; RUNNING visible")
 
     def test_result_kinds_binary_output_and_worker_reuse(self):
         worker = self.worker()
@@ -244,7 +290,7 @@ class ServerResultsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="job-runner-team12-") as directory:
             executable = str(Path(directory) / "server")
             subprocess.run(
-                ["cc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                ["cc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-pthread",
                  "-DTEAM_NUMBER=12", str(ROOT / "src/server.c"),
                  str(ROOT / "src/jobs.c"), str(ROOT / "src/net_utils.c"),
                  "-o", executable], check=True,

@@ -1,0 +1,44 @@
+PHASE 6 VALIDATION
+
+MILESTONE 1: concurrent server
+Files: src/server.c, src/net_utils.c, Makefile, tests/test_server_results.py
+
+Commands:
+make all test_jobs CFLAGS='-Wall -Wextra -Werror'
+./test_jobs
+Output: server, worker, and client compiled without warnings; jobs tests passed.
+
+$ python3 -B -m unittest discover -s tests -v
+test_bad_fetch_headers_and_truncated_bodies_are_protocol_errors (test_client.ClientTest.test_bad_fetch_headers_and_truncated_bodies_are_protocol_errors) ... ok
+test_cannot_connect_uses_exact_message_and_code_three (test_client.ClientTest.test_cannot_connect_uses_exact_message_and_code_three) ... ok
+test_code_three_is_not_a_server_reply (test_client.ClientTest.test_code_three_is_not_a_server_reply) ... ok
+test_fetch_binary_empty_and_maximum_output (test_client.ClientTest.test_fetch_binary_empty_and_maximum_output) ... ok
+test_fetch_reply_routing_and_spec_codes (test_client.ClientTest.test_fetch_reply_routing_and_spec_codes) ... ok
+test_ordinary_reply_codes_one_and_two_use_stdout (test_client.ClientTest.test_ordinary_reply_codes_one_and_two_use_stdout) ... ok
+test_submit_and_status_use_line_replies (test_client.ClientTest.test_submit_and_status_use_line_replies) ... ok
+test_usage_and_command_errors_are_code_four_before_connecting (test_client.ClientTest.test_usage_and_command_errors_are_code_four_before_connecting) ... ok
+test_command_limit_validation_and_table_growth (test_server_results.ServerResultsTest.test_command_limit_validation_and_table_growth) ... ok
+test_disconnects_during_header_or_body_requeue (test_server_results.ServerResultsTest.test_disconnects_during_header_or_body_requeue) ... ok
+test_eight_clients_reply_promptly_and_running_status_is_visible (test_server_results.ServerResultsTest.test_eight_clients_reply_promptly_and_running_status_is_visible) ... ok
+test_malformed_results_disconnect_and_requeue_without_reading_body (test_server_results.ServerResultsTest.test_malformed_results_disconnect_and_requeue_without_reading_body) ... ok
+test_missing_or_truncated_output_returns_error_before_header (test_server_results.ServerResultsTest.test_missing_or_truncated_output_returns_error_before_header) ... ok
+test_no_worker_stays_queued_and_server_accepts_again (test_server_results.ServerResultsTest.test_no_worker_stays_queued_and_server_accepts_again) ... ok
+test_output_write_failure_never_marks_finished (test_server_results.ServerResultsTest.test_output_write_failure_never_marks_finished) ... ok
+test_queued_status_fetch_unknown_ids_and_cancel_stub (test_server_results.ServerResultsTest.test_queued_status_fetch_unknown_ids_and_cancel_stub) ... ok
+test_real_client_and_worker_workflow (test_server_results.ServerResultsTest.test_real_client_and_worker_workflow) ... ok
+test_result_kinds_binary_output_and_worker_reuse (test_server_results.ServerResultsTest.test_result_kinds_binary_output_and_worker_reuse) ... ok
+test_silent_connection_does_not_block_clients (test_server_results.ServerResultsTest.test_silent_connection_does_not_block_clients) ... ok
+test_status_and_fetch_reject_bad_request_arity (test_server_results.ServerResultsTest.test_status_and_fetch_reject_bad_request_arity) ... ok
+test_status_and_fetch_reject_unsafe_or_oversized_ids (test_server_results.ServerResultsTest.test_status_and_fetch_reject_unsafe_or_oversized_ids) ... ok
+test_team_twelve_override_matches_unknown_id_spec_example (test_server_results.ServerResultsTest.test_team_twelve_override_matches_unknown_id_spec_example) ... ok
+test_unknown_id_cli_output_matches_spec (test_server_results.ServerResultsTest.test_unknown_id_cli_output_matches_spec) ... ok
+test_worker_error_requeues_without_a_sixth_state (test_server_results.ServerResultsTest.test_worker_error_requeues_without_a_sixth_state) ... ok
+
+----------------------------------------------------------------------
+Ran 24 tests in 3.770s
+
+OK
+M1 acceptance: eight sleep-2 submits returned in 0.011s; RUNNING visible
+
+Exit: 0
+
