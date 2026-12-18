@@ -30,13 +30,12 @@ renames it, and syncs the output directory before recording a terminal state.
 FETCH streams the recorded byte count from the file. Missing, nonregular, or
 wrong-sized files produce `4 ERR output unavailable` and a server error log.
 A read error after the header closes the connection, so the client detects a
-truncated body. FETCH treats CANCELLED as finished, with its captured output;
-a future cancellation handler must save even an empty file before finishing.
-CANCEL currently replies `4 ERR not implemented`.
+truncated body. FETCH treats CANCELLED as finished, with its captured output,
+which may be empty.
 
 The client writes ordinary reply text with codes 0, 1, and 2 to stdout; code 4
 goes to stderr. UNKNOWN includes the requested ID (`T5-99 UNKNOWN`), as does
-the future code-1 cancel reply (`T5-1 ALREADY FINISHED`). Successful FETCH writes
+the code-1 cancel reply (`T5-1 ALREADY FINISHED`). Successful FETCH writes
 only output bytes, with no extra newline. Its code-1 NOT FINISHED reply is the
 exception: `<id> NOT FINISHED` goes to stderr and stdout stays empty. FETCH's
 code-2 UNKNOWN still goes to stdout. Local errors, including cannot-connect,
@@ -120,10 +119,32 @@ Currently the table/counter are lost on restart,
 although output files remain; start fresh test runs in a separate directory.
 `out/` and `jobs.log` are ignored by Git.
 
-The server still has one worker and blocks while each command runs. K and
-priority are recorded but do not schedule parallel work. Queued jobs are not
-automatically dispatched when a worker arrives. Timeout enforcement, actual
-cancellation, concurrent clients, scheduling, and recovery belong to later phases.
+## Timeouts and cancellation
+
+The worker puts every job in its own process group (`setpgid`) and kills the whole
+group with `kill(-pid, SIGKILL)`, so `sh` and everything it started die together.
+It stores the reason before killing, because `waitpid` only reports "signal 9":
+a timeout becomes KILLED TIMEOUT, a cancel becomes CANCELLED, and worker shutdown
+becomes KILLED SIGNAL 9. Deadlines use the monotonic clock, one per job.
+
+Cancelling a QUEUED job only changes the table. For a RUNNING job the server sends
+CANCEL to the job's worker and answers the client **after** the worker reports that
+the job has stopped. The client's thread sleeps on the condition variable
+`job_stopped` until then, so a STATUS right after the reply never says RUNNING.
+If a job finishes while its cancel is on the way, the cancel wins. If the worker
+disconnects, the job is CANCELLED. If it does not answer within 5 seconds, the
+client gets `4 ERR cancel not confirmed` and the request stays remembered.
+
+## Threads and locks
+
+The server starts one thread per connection, so a silent client blocks nobody.
+The worker starts one thread per running job, at most K, while its main thread
+keeps reading RUN and CANCEL. The server's locks are always taken in this order:
+
+1. `dispatch_lock`: one dispatch or cancel at a time, so RUN is sent before CANCEL.
+2. a worker's `send_lock`: one whole message at a time on that worker's socket.
+3. `table_lock`: the job table, worker table, and ID counter. It is never held
+   while reading from or writing to a socket.
 
 ## Tests
 

@@ -10,6 +10,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <poll.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -102,7 +103,8 @@ static pthread_attr_t task_attributes;
 static Task *tasks;
 static int running_jobs, task_count, capacity, stopping;
 static int server_fd = -1;
-static volatile sig_atomic_t stop_requested;
+/* Set by the signal handler, read by other threads: must be a lock-free atomic. */
+static atomic_int stop_requested;
 static int signal_pipe[2] = { -1, -1 };
 
 static void termination_signal(int signal_number)

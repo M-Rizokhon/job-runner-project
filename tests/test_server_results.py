@@ -273,6 +273,96 @@ class ServerResultsTest(unittest.TestCase):
         self.assertEqual(self.request(b"CANCEL " + job_id),
                          (b"1 " + job_id + b" ALREADY FINISHED\n", b""))
 
+    def wait_running(self, job_id):
+        deadline = time.monotonic() + 3
+        while self.request(b"STATUS " + job_id)[0] != b"0 " + job_id + b" RUNNING\n":
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.005)
+
+    def test_status_right_after_cancel_is_never_running(self):
+        worker = self.start_real_worker()
+        for _ in range(20):
+            job_id = self.submit_command("sleep 30", timeout=60)
+            self.wait_running(job_id)
+            self.assertEqual(self.request(b"CANCEL " + job_id)[0],
+                             b"0 " + job_id + b" CANCELLED\n")
+            # One look only, no retry: the first answer must already be right.
+            self.assertEqual(self.request(b"STATUS " + job_id)[0],
+                             b"0 " + job_id + b" CANCELLED\n")
+            self.assertEqual(self.descendants(worker.pid), [])
+
+    def test_cancel_waits_for_worker_without_blocking_other_clients(self):
+        worker = self.worker()
+        job_id = self.submit(worker)
+        with self.connect() as first, self.connect() as second:
+            for client in (first, second):
+                client.sendall(b"CANCEL " + job_id + b"\n")
+                self.assertEqual(self.read_line(worker), b"CANCEL " + job_id + b"\n")
+            first.settimeout(0.3)
+            with self.assertRaises(TimeoutError):
+                first.recv(1)
+            first.settimeout(3)
+            # While both cancels sleep, the server still serves everybody else.
+            self.assertEqual(self.request(b"STATUS " + job_id)[0],
+                             b"0 " + job_id + b" RUNNING\n")
+            other_id = self.submit_command("true")
+            worker.sendall(b"RESULT " + job_id + b" CANCELLED 0 0\n")
+            for client in (first, second):
+                self.assertEqual(self.read_line(client), b"0 " + job_id + b" CANCELLED\n")
+        self.assertEqual(self.read_line(worker), b"RUN " + other_id + b" 10 true\n")
+
+    def test_cancel_is_kept_when_worker_disappears(self):
+        worker = self.worker()
+        job_id = self.submit(worker)
+        with self.connect() as client:
+            client.sendall(b"CANCEL " + job_id + b"\n")
+            self.assertEqual(self.read_line(worker), b"CANCEL " + job_id + b"\n")
+            worker.close()
+            self.assertEqual(self.read_line(client), b"0 " + job_id + b" CANCELLED\n")
+        self.assertEqual(self.request(b"STATUS " + job_id)[0],
+                         b"0 " + job_id + b" CANCELLED\n")
+
+    def test_cancel_gives_up_on_a_hanging_worker(self):
+        worker = self.worker()
+        job_id = self.submit(worker)
+        with self.connect() as client:
+            client.settimeout(8)
+            started = time.monotonic()
+            client.sendall(b"CANCEL " + job_id + b"\n")
+            self.assertEqual(self.read_line(client), b"4 ERR cancel not confirmed\n")
+            self.assertGreater(time.monotonic() - started, 4)
+        # The request is remembered: a late DONE still becomes CANCELLED.
+        worker.sendall(b"RESULT " + job_id + b" DONE 0 0\n")
+        self.assertEqual(self.wait_done(job_id), b"0 " + job_id + b" CANCELLED\n")
+
+    def test_cancel_racing_with_job_finish_gives_one_consistent_answer(self):
+        worker = self.start_real_worker(4)
+        def race(number):
+            job_id = self.submit_command("sleep 0.05")
+            time.sleep(0.03 + (number % 20) * 0.003)
+            return job_id, self.request(b"CANCEL " + job_id)[0]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(race, range(200)))
+        answers = {"cancelled": 0, "finished": 0}
+        for job_id, answer in results:
+            status = self.request(b"STATUS " + job_id)[0]
+            if answer == b"0 " + job_id + b" CANCELLED\n":
+                answers["cancelled"] += 1
+                self.assertEqual(status, b"0 " + job_id + b" CANCELLED\n")
+            else:
+                answers["finished"] += 1
+                self.assertEqual(answer, b"1 " + job_id + b" ALREADY FINISHED\n")
+                self.assertEqual(status, b"0 " + job_id + b" DONE 0\n")
+        # Both sides must win sometimes, or this test did not create a race.
+        self.assertGreater(answers["cancelled"], 0)
+        self.assertGreater(answers["finished"], 0)
+        self.assertEqual(self.descendants(worker.pid), [])
+        # All four slots must still be free.
+        ids = [self.submit_command("sleep 1") for _ in range(4)]
+        for job_id in ids:
+            self.wait_running(job_id)
+        print(f"Cancel/finish race: {answers}")
+
     def test_cancel_validates_unknown_and_malformed_ids(self):
         self.assertEqual(self.request(b"CANCEL T5-999"), (b"2 T5-999 UNKNOWN\n", b""))
         self.assertEqual(self.request(b"CANCEL"), (b"4 ERR bad request\n", b""))
@@ -515,8 +605,9 @@ class ServerResultsTest(unittest.TestCase):
         running = [job_id for job_id in ids
                    if self.request(b"STATUS " + job_id)[0].endswith(b" RUNNING\n")]
         self.assertEqual(len(running), 1)
-        for job_id in sorted(ids):
-            self.wait_for(self.stdout, b"job " + job_id + b" finished: DONE 0")
+        # Simultaneous submits may start in any order, so allow 8 x 2 s for each job.
+        for job_id in ids:
+            self.assertEqual(self.wait_done(job_id, 20), b"0 " + job_id + b" DONE 0\n")
         print(f"M1 acceptance: eight sleep-2 submits returned in {elapsed:.3f}s; RUNNING visible")
 
     def test_result_kinds_binary_output_and_worker_reuse(self):
