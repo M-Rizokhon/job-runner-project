@@ -1,9 +1,15 @@
+#define _GNU_SOURCE
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/prctl.h>
+
+extern char **environ;
 #include "runner.h"
 
 
@@ -15,11 +21,12 @@ struct job_result run_job(const char* command) {
     res.output_len = 0;
 
     int fds[2];
-    if (pipe(fds) == -1) {
+    if (pipe2(fds, O_CLOEXEC) == -1) {
         perror("pipe");
         return res;
     }
 
+    pid_t parent = getpid();
     pid_t pid = fork();
 
     if (pid < 0) {
@@ -28,18 +35,23 @@ struct job_result run_job(const char* command) {
         close(fds[1]);
         return res;
     } else if (pid == 0) {
-        setpgid(0, 0);
+        if (setpgid(0, 0) == -1 || prctl(PR_SET_PDEATHSIG, SIGKILL) == -1 ||
+            getppid() != parent) _exit(127);
         if (dup2(fds[1], STDOUT_FILENO) == -1 || dup2(fds[1], STDERR_FILENO) == -1) {
-            perror("dup2");
+            static const char message[] = "runner: dup2 failed\n";
+            (void)write(STDERR_FILENO, message, sizeof message - 1);
             _exit(127);
         }
         close(fds[0]);
         close(fds[1]);   
-        execl("/bin/sh", "sh", "-c", command, (char*)NULL);
-
-        perror("execl");
+        char *const arguments[] = { "sh", "-c", (char *)command, NULL };
+        execve("/bin/sh", arguments, environ);
+        static const char message[] = "runner: exec failed\n";
+        (void)write(STDERR_FILENO, message, sizeof message - 1);
         _exit(127);
     } else {
+        /* Either parent or child establishes the group before later cancellation. */
+        (void)setpgid(pid, pid);
         close(fds[1]);
         char chunk[4096];
         

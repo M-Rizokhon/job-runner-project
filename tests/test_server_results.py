@@ -122,6 +122,8 @@ class ServerResultsTest(unittest.TestCase):
             return header, bytes(body)
 
     def start_real_worker(self, capacity=1):
+        marker = f"worker connected, K={capacity}\n".encode()
+        before = self.contents(self.stdout).count(marker)
         log = tempfile.TemporaryFile()
         self.addCleanup(log.close)
         process = subprocess.Popen(
@@ -133,8 +135,98 @@ class ServerResultsTest(unittest.TestCase):
                 process.terminate()
             process.wait(timeout=3)
         self.addCleanup(stop)
-        self.wait_for(self.stdout, f"worker connected, K={capacity}\n".encode())
+        deadline = time.monotonic() + 3
+        while self.contents(self.stdout).count(marker) <= before:
+            if process.poll() is not None or time.monotonic() >= deadline:
+                self.fail(f"Worker failed to register: {self.contents(log)!r}")
+            time.sleep(0.01)
         return process
+
+    def submit_command(self, command, timeout=10):
+        with self.connect() as client:
+            client.sendall(f"SUBMIT {timeout} 0 {command}\n".encode())
+            response = self.read_line(client)
+        self.assertTrue(response.startswith(b"0 T"), response)
+        return response.strip().split()[1]
+
+    def wait_done(self, job_id, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            status = self.request(b"STATUS " + job_id)[0]
+            if not status.endswith((b" QUEUED\n", b" RUNNING\n")):
+                return status
+            time.sleep(0.02)
+        self.fail(f"Job did not finish: {job_id!r}")
+
+    def test_k2_worker_runs_two_sleep3_jobs_in_parallel(self):
+        worker = self.start_real_worker(2)
+        started = time.monotonic()
+        ids = [self.submit_command("sleep 3") for _ in range(2)]
+        maximum = 0
+        deadline = started + 5
+        while time.monotonic() < deadline:
+            count = sum(command == [b"sleep", b"3"]
+                        for _, command in self.descendants(worker.pid))
+            maximum = max(maximum, count)
+            self.assertLessEqual(count, 2)
+            if all(self.request(b"STATUS " + job_id)[0].endswith(b" DONE 0\n") for job_id in ids):
+                break
+            time.sleep(0.03)
+        else:
+            self.fail("K=2 jobs did not finish in five seconds")
+        elapsed = time.monotonic() - started
+        self.assertEqual(maximum, 2)
+        self.assertGreaterEqual(elapsed, 3)
+        self.assertLess(elapsed, 4.5)
+        self.assertEqual(self.descendants(worker.pid), [])
+        print(f"M3 acceptance: K=2 two sleep-3 jobs finished in {elapsed:.3f}s; max sleepers={maximum}")
+
+    def test_two_workers_share_jobs(self):
+        first = self.start_real_worker()
+        second = self.start_real_worker()
+        ids = [self.submit_command("sleep 1") for _ in range(2)]
+        deadline = time.monotonic() + 0.8
+        while time.monotonic() < deadline:
+            if self.descendants(first.pid) and self.descendants(second.pid):
+                break
+            time.sleep(0.01)
+        else:
+            self.fail("Jobs were not spread across both workers")
+        for job_id in ids:
+            self.assertTrue(self.wait_done(job_id).endswith(b" DONE 0\n"))
+
+    def test_parallel_binary_results_and_no_inherited_pipe_delays(self):
+        worker = self.start_real_worker(2)
+        baseline_fds = len(list(Path(f"/proc/{worker.pid}/fd").iterdir()))
+        long_job = self.submit_command("sleep 1")
+        started = time.monotonic()
+        short_job = self.submit_command("printf short")
+        self.assertTrue(self.wait_done(short_job, 0.8).endswith(b" DONE 0\n"))
+        self.assertLess(time.monotonic() - started, 0.8)
+        self.assertTrue(self.wait_done(long_job).endswith(b" DONE 0\n"))
+        ids = [self.submit_command("head -c 65536 /dev/zero"),
+               self.submit_command(r"head -c 65536 /dev/zero | tr '\000' A")]
+        for job_id, body in zip(ids, (b"\0" * 65536, b"A" * 65536)):
+            self.assertTrue(self.wait_done(job_id).endswith(b" DONE 0\n"))
+            self.assertEqual(self.request(b"FETCH " + job_id), (b"0 OUTPUT 65536\n", body))
+        self.assertEqual(len(list(Path(f"/proc/{worker.pid}/fd").iterdir())), baseline_fds)
+        self.assertEqual(self.descendants(worker.pid), [])
+
+    def test_sigkill_worker_requeues_job_for_replacement(self):
+        worker = self.start_real_worker()
+        job_id = self.submit_command("exec sleep 3")
+        deadline = time.monotonic() + 2
+        while not self.descendants(worker.pid):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        worker.kill()
+        worker.wait(timeout=2)
+        self.wait_for(self.stderr, b"job " + job_id + b" returned to QUEUED")
+        self.assertEqual(self.request(b"STATUS " + job_id),
+                         (b"0 " + job_id + b" QUEUED\n", b""))
+        self.start_real_worker()
+        self.assertTrue(self.wait_done(job_id, 5).endswith(b" DONE 0\n"))
+        self.assertIn(b"job " + job_id + b" dispatched, worker=2", self.contents(self.stdout))
 
     @staticmethod
     def descendants(parent):

@@ -51,3 +51,11 @@ M1 acceptance: eight sleep-2 submits returned in 0.007s; RUNNING visible
 M2 acceptance: K=1 three sleep-3 jobs finished in 9.132s; max sleepers=1
 Initial run exposed old fixture assumptions (14 failures, 1 error); fixtures corrected for FIFO redispatch.
 Real K=2 execution deferred to milestone 3; K=2 reservations verified with simulated workers.
+
+MILESTONE 3: concurrent worker and close-on-exec pipes
+Files: src/worker.c, src/runner.c, tests/test_server_results.py
+Commands: make all test_job CFLAGS='-Wall -Wextra -Werror'; ./test_job 'printf hello; exit 7'; python3 -B -m unittest discover -s tests -v
+Outputs: warning-free build; helloDONE 7; Ran 32 tests in 36.741s; OK
+M3 acceptance: K=2 two sleep-3 jobs finished in 3.060s; max sleepers=2
+M2 regression: K=1 three sleep-3 jobs finished in 9.120s; max sleepers=1
+Passed real SIGKILL recovery, two-worker distribution, binary framing, FD baseline, and no-child checks.

@@ -5,6 +5,9 @@
 #include <unistd.h>
 #include <string.h>
 #include "runner.h"
+#include <pthread.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 
 /*
  * Parse the portion after "RUN ".
@@ -78,164 +81,171 @@ static const char *protocol_kind(enum job_kind kind)
     return NULL;
 }
 
-int main(int argc, char* argv[]) {  
+typedef struct Task {
+    char id[64];
+    char command[MAX_COMMAND + 1];
+    long timeout;
+    int executing;
+    struct Task *next;
+} Task;
+
+static pthread_mutex_t tasks_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t tasks_changed = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t send_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_attr_t task_attributes;
+static Task *tasks;
+static int running_jobs, task_count, capacity, stopping, server_fd;
+
+/* Covers the whole frame: no other thread can interleave header/body bytes. */
+static int send_result(const char *id, const struct job_result *result)
+{
+    const char *kind = protocol_kind(result->kind);
+    size_t length = result->output_len;
+    if (kind == NULL || length > JOB_OUTPUT_MAX) return -1;
+    int number = (result->kind == JOB_DONE || result->kind == JOB_KILLED_SIGNAL)
+                 ? result->num : 0;
+    char header[256];
+    int n = snprintf(header, sizeof header, "RESULT %s %s %d %zu\n",
+                     id, kind, number, length);
+    if (n < 0 || (size_t)n >= sizeof header) return -1;
+    pthread_mutex_lock(&send_lock);
+    int sent = send_all(server_fd, header, (size_t)n);
+    if (sent == 0 && length > 0) sent = send_all(server_fd, result->output, length);
+    pthread_mutex_unlock(&send_lock);
+    if (sent == -1) shutdown(server_fd, SHUT_RDWR);
+    return sent;
+}
+
+static void *execute_task(void *argument)
+{
+    Task *task = argument;
+    /* Timeout support is added in the next milestone. */
+    struct job_result result = run_job(task->command);
+    pthread_mutex_lock(&tasks_lock);
+    task->executing = 0;
+    running_jobs--; /* Free capacity before the server can receive RESULT. */
+    pthread_mutex_unlock(&tasks_lock);
+    if (send_result(task->id, &result) == -1) perror("worker: sending RESULT");
+    pthread_mutex_lock(&tasks_lock);
+    Task **link = &tasks;
+    while (*link != task) link = &(*link)->next;
+    *link = task->next;
+    free(task);
+    task_count--;
+    pthread_cond_broadcast(&tasks_changed);
+    pthread_mutex_unlock(&tasks_lock);
+    return NULL;
+}
+
+static void start_task(const char *id, long timeout, const char *command)
+{
+    Task *task = calloc(1, sizeof *task);
+    if (task == NULL) {
+        struct job_result result = { .kind = JOB_ERROR };
+        send_result(id, &result);
+        return;
+    }
+    memcpy(task->id, id, strlen(id) + 1);
+    memcpy(task->command, command, strlen(command) + 1);
+    task->timeout = timeout;
+    task->executing = 1;
+    pthread_mutex_lock(&tasks_lock);
+    int duplicate = 0;
+    for (Task *current = tasks; current; current = current->next)
+        if (current->executing && strcmp(current->id, id) == 0) duplicate = 1;
+    if (stopping || running_jobs >= capacity || duplicate) {
+        pthread_mutex_unlock(&tasks_lock);
+        fprintf(stderr, "worker: rejecting duplicate or excess RUN\n");
+        free(task);
+        return;
+    }
+    task->next = tasks;
+    tasks = task;
+    running_jobs++;
+    task_count++;
+    pthread_t thread;
+    int error = pthread_create(&thread, &task_attributes, execute_task, task);
+    if (error != 0) {
+        tasks = task->next;
+        running_jobs--;
+        task_count--;
+        pthread_mutex_unlock(&tasks_lock);
+        free(task);
+        fprintf(stderr, "worker: pthread_create: %s\n", strerror(error));
+        struct job_result result = { .kind = JOB_ERROR };
+        send_result(id, &result);
+        return;
+    }
+    pthread_mutex_unlock(&tasks_lock);
+}
+
+int main(int argc, char *argv[])
+{
     setvbuf(stdout, NULL, _IOLBF, 0);
-
-    if (argc != 3 && argc != 4) {
+    long port, k = 1;
+    if ((argc != 3 && argc != 4) || parse_long(argv[2], &port) == -1 ||
+        port < 1 || port > 65535 ||
+        (argc == 4 && (parse_long(argv[3], &k) == -1 || k < 1 || k > MAX_WORKER_K))) {
         fprintf(stderr, "Usage: %s <host> <port> [K]\n", argv[0]);
         return EXIT_FAILURE;
     }
-
-    const char* host = argv[1];
-
-    long port_value;
-    long k_value = 1;
-
-    if (parse_long(argv[2], &port_value) != 0 ||
-        port_value < 1 || port_value > 65535 || 
-        (argc == 4 && (parse_long(argv[3], &k_value) != 0 ||
-        k_value < 1 || k_value > MAX_WORKER_K))) {
-        
-        fprintf(stderr, "Usage: %s <host> <port> [K]\n", argv[0]);
+    capacity = (int)k;
+    if (pthread_attr_init(&task_attributes) != 0) return EXIT_FAILURE;
+    if (pthread_attr_setdetachstate(&task_attributes, PTHREAD_CREATE_DETACHED) != 0)
         return EXIT_FAILURE;
-    }
-
-    int port = (int)port_value;
-    int k = (int)k_value;
-
-    int worker_fd = connect_to(host, port);
-    if (worker_fd == -1) {
+    server_fd = connect_to(argv[1], (int)port);
+    if (server_fd == -1) {
         perror("worker: connect");
+        pthread_attr_destroy(&task_attributes);
         return EXIT_FAILURE;
     }
-
-
+    struct timeval timeout = { .tv_sec = 1 };
+    if (setsockopt(server_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout) == -1) {
+        close(server_fd);
+        pthread_attr_destroy(&task_attributes);
+        return EXIT_FAILURE;
+    }
     char hello[64];
-    int len = snprintf(hello, sizeof hello, "WORKER %d\n", k);
-    
-    if (len < 0 || (size_t)len >= sizeof hello) {
-        fprintf(stderr, "worker: failed to format hello\n");
-        close(worker_fd);
+    int length = snprintf(hello, sizeof hello, "WORKER %d\n", capacity);
+    if (length < 0 || (size_t)length >= sizeof hello ||
+        send_all(server_fd, hello, (size_t)length) == -1) {
+        perror("worker: hello");
+        close(server_fd);
+        pthread_attr_destroy(&task_attributes);
         return EXIT_FAILURE;
     }
-
-    if (send_all(worker_fd, hello, (size_t)len) == -1) {
-        perror("worker: send_all");
-        close(worker_fd);
-        return EXIT_FAILURE;
-    }
-
-    printf("worker: connected to %s:%d, K=%d\n", host, port, k);
-    
-    
+    printf("worker: connected to %s:%ld, K=%d\n", argv[1], port, capacity);
+    int exit_code = EXIT_SUCCESS;
     char line[PROTOCOL_LINE_SIZE];
-
     for (;;) {
-        ssize_t n = read_line(worker_fd, line, sizeof line);
-
-        if (n == 0) {
-            printf("worker: server closed the connection\n");
-            close(worker_fd);
-            return EXIT_SUCCESS;
+        ssize_t n = read_line(server_fd, line, sizeof line);
+        if (n <= 0) {
+            if (n == -1) { perror("worker: read_line"); exit_code = EXIT_FAILURE; }
+            else printf("worker: server closed the connection\n");
+            break;
         }
-
-        if (n == -1) {
-            perror("worker: read_line");
-            close(worker_fd);
-            return EXIT_FAILURE;
-        }
-
-        /* Reject embedded NUL bytes in a text protocol line. */
         if (memchr(line, '\0', (size_t)n) != NULL) {
             fprintf(stderr, "worker: malformed line\n");
             continue;
         }
-
-        /* Strip '\n' and an optional preceding '\r'. */
         line[--n] = '\0';
-
-        if (n > 0 && line[n - 1] == '\r') {
-            line[--n] = '\0';
-        }
-
-        /* Separate the protocol word from its arguments. */
+        if (n > 0 && line[n - 1] == '\r') line[--n] = '\0';
         char *rest = strchr(line, ' ');
-
-        if (rest != NULL) {
-            *rest = '\0';
-            rest++;
-        }
-
-        /* Ignore unknown protocol words for this phase. */
-        if (strcmp(line, "RUN") != 0) {
-            continue;
-        }
-
-        char *id;
-        char *command;
-        long timeout;
-
-        if (parse_run(rest, &id, &timeout, &command) == -1) {
+        if (rest) *rest++ = '\0';
+        if (strcmp(line, "RUN") != 0) continue;
+        char *id, *command;
+        long job_timeout;
+        if (parse_run(rest, &id, &job_timeout, &command) == -1) {
             fprintf(stderr, "worker: malformed RUN line\n");
             continue;
         }
-
-        /*
-         * TODO: enforce timeout when timeout support is implemented.
-         * For now, run_job runs synchronously without a time limit.
-         */
-        (void)timeout;
-
-        /*
-         * One local result for this iteration.
-         * Do not pass this large structure to helpers by value.
-         */
-        struct job_result res = run_job(command);
-
-        const char *kind = protocol_kind(res.kind);
-
-        if (kind == NULL || res.output_len > sizeof res.output) {
-            fprintf(stderr, "worker: invalid job result\n");
-            close(worker_fd);
-            return EXIT_FAILURE;
-        }
-
-        /* Other result kinds use 0 for the numeric field. */
-        int num = 0;
-
-        if (res.kind == JOB_DONE || res.kind == JOB_KILLED_SIGNAL) {
-            num = res.num;
-        }
-
-        char header[256];
-        int length = snprintf(header, sizeof header,
-                              "RESULT %s %s %d %zu\n",
-                              id, kind, num, res.output_len);
-
-        if (length < 0 || (size_t)length >= sizeof header) {
-            fprintf(stderr, "worker: RESULT header too long\n");
-            close(worker_fd);
-            return EXIT_FAILURE;
-        }
-
-        if (send_all(worker_fd, header, (size_t)length) == -1) {
-            perror("worker: sending RESULT header");
-            close(worker_fd);
-            return EXIT_FAILURE;
-        }
-
-        if (res.output_len > 0 &&
-            send_all(worker_fd, res.output, res.output_len) == -1) {
-            perror("worker: sending RESULT body");
-            close(worker_fd);
-            return EXIT_FAILURE;
-        }
-
-        /* No extra newline: the body is exactly output_len bytes. */
+        start_task(id, job_timeout, command);
     }
+    pthread_mutex_lock(&tasks_lock);
+    stopping = 1;
+    while (task_count > 0) pthread_cond_wait(&tasks_changed, &tasks_lock);
+    pthread_mutex_unlock(&tasks_lock);
+    close(server_fd);
+    pthread_attr_destroy(&task_attributes);
+    return exit_code;
 }
-
-
-
-
-
