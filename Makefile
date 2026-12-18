@@ -5,14 +5,15 @@ THREAD_FLAGS = -pthread
 .PHONY: all test clean
 all: server worker client
 
-server: src/server.c src/scheduler.c src/scheduler.h src/jobs.c src/jobs.h src/net_utils.c src/net_utils.h src/config.h
+server: src/server.c src/scheduler.c src/scheduler.h src/jobs.c src/jobs.h src/net_utils.c src/net_utils.h src/config.h src/resources.c src/resources.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(THREAD_FLAGS) src/server.c \
 		src/scheduler.c \
 		src/jobs.c \
+		src/resources.c \
 		src/net_utils.c $(LDFLAGS) $(LDLIBS) -o $@
 
-worker: src/worker.c src/runner.c src/runner.h src/net_utils.c src/net_utils.h src/config.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(THREAD_FLAGS) src/worker.c src/runner.c src/net_utils.c $(LDFLAGS) $(LDLIBS) -o $@
+worker: src/worker.c src/runner.c src/runner.h src/net_utils.c src/net_utils.h src/config.h src/resources.c src/resources.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(THREAD_FLAGS) src/worker.c src/runner.c src/resources.c src/net_utils.c $(LDFLAGS) $(LDLIBS) -o $@
 
 client: src/client.c src/net_utils.c src/net_utils.h src/config.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(THREAD_FLAGS) src/client.c src/net_utils.c $(LDFLAGS) $(LDLIBS) -o $@

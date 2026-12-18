@@ -16,6 +16,7 @@
 #include "net_utils.h"
 #include "jobs.h"
 #include "scheduler.h"
+#include "resources.h"
 #include <sys/time.h>
 #include <time.h>
 
@@ -611,6 +612,10 @@ int main(int argc, char *argv[])
     long port;
     if (argc != 2 || parse_long(argv[1], &port) == -1 || port < 1 || port > 65535) {
         fprintf(stderr, "Usage: %s <port>\n", argv[0]);
+        return EXIT_FAILURE;
+    }
+    if (resources_init_server() == -1) {
+        perror("server: resources");
         return EXIT_FAILURE;
     }
     if (mkdir("out", 0777) == -1 && errno != EEXIST) {

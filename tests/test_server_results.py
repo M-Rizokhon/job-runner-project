@@ -26,11 +26,12 @@ class ServerResultsTest(unittest.TestCase):
              *EXTRA_CFLAGS,
              str(ROOT / "src/server.c"), str(ROOT / "src/scheduler.c"), str(ROOT / "src/jobs.c"),
              str(ROOT / "src/net_utils.c"),
+             str(ROOT / "src/resources.c"),
              "-o", cls.server],
             check=True,
         )
         for name, sources in (("client", ["client.c", "net_utils.c"]),
-                              ("worker", ["worker.c", "runner.c", "net_utils.c"])):
+                              ("worker", ["worker.c", "runner.c", "net_utils.c", "resources.c"])):
             executable = str(Path(cls.build.name) / name)
             subprocess.run(
                 ["cc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-pthread",
@@ -753,7 +754,8 @@ class ServerResultsTest(unittest.TestCase):
                  *EXTRA_CFLAGS,
                  "-DTEAM_NUMBER=12", str(ROOT / "src/server.c"),
                  str(ROOT / "src/jobs.c"), str(ROOT / "src/net_utils.c"),
-                 str(ROOT / "src/scheduler.c"), "-o", executable], check=True,
+                 str(ROOT / "src/scheduler.c"),
+                 str(ROOT / "src/resources.c"), "-o", executable], check=True,
             )
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
