@@ -59,3 +59,10 @@ Outputs: warning-free build; helloDONE 7; Ran 32 tests in 36.741s; OK
 M3 acceptance: K=2 two sleep-3 jobs finished in 3.060s; max sleepers=2
 M2 regression: K=1 three sleep-3 jobs finished in 9.120s; max sleepers=1
 Passed real SIGKILL recovery, two-worker distribution, binary framing, FD baseline, and no-child checks.
+
+MILESTONE 4: timeout and cancellation
+Files: src/runner.c, src/runner.h, src/worker.c, src/server.c, src/jobs.c, src/jobs.h, tests/test_server_results.py
+Commands: make all test_job test_jobs CFLAGS='-Wall -Wextra -Werror'; ./test_job 'printf hello; exit 7'; ./test_jobs; python3 -B -m unittest discover -s tests -v
+Outputs: warning-free builds; helloDONE 7; jobs and scheduler tests passed; Ran 36 tests in 40.078s; OK
+M4 acceptance: sleep-100 timeout classified KILLED TIMEOUT in 2.045s; no children
+Passed queued/running cancellation, repeat-cancel replies, partial/empty output, closed output pipes and continuous-output timeout tests.

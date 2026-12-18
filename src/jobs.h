@@ -26,6 +26,7 @@ typedef struct {
     KillReason reason;
     int number;
     int worker_id;              /* -1 unless assigned to a worker. */
+    int cancel_requested;       /* Protected by the server's table_lock. */
     time_t submitted, started, finished;
     size_t output_len;          /* Bytes live in out/<id>, not in this record. */
 } Job;

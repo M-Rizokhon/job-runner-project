@@ -228,6 +228,54 @@ class ServerResultsTest(unittest.TestCase):
         self.assertTrue(self.wait_done(job_id, 5).endswith(b" DONE 0\n"))
         self.assertIn(b"job " + job_id + b" dispatched, worker=2", self.contents(self.stdout))
 
+    def test_timeout_kills_sleep100_group_after_two_seconds(self):
+        worker = self.start_real_worker()
+        started = time.monotonic()
+        job_id = self.submit_command("sleep 100", timeout=2)
+        status = self.wait_done(job_id, 4)
+        elapsed = time.monotonic() - started
+        self.assertEqual(status, b"0 " + job_id + b" KILLED TIMEOUT\n")
+        self.assertGreaterEqual(elapsed, 2)
+        self.assertLess(elapsed, 3.5)
+        self.assertEqual(self.descendants(worker.pid), [])
+        self.assertEqual(self.request(b"FETCH " + job_id), (b"0 OUTPUT 0\n", b""))
+        print(f"M4 acceptance: sleep-100 timeout classified KILLED TIMEOUT in {elapsed:.3f}s; no children")
+
+    def test_running_cancel_stops_job_and_preserves_partial_output(self):
+        worker = self.start_real_worker()
+        job_id = self.submit_command("printf partial; sleep 30", timeout=60)
+        deadline = time.monotonic() + 2
+        while not self.descendants(worker.pid):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        started = time.monotonic()
+        self.assertEqual(self.request(b"CANCEL " + job_id),
+                         (b"0 " + job_id + b" CANCELLED\n", b""))
+        self.assertEqual(self.wait_done(job_id), b"0 " + job_id + b" CANCELLED\n")
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(self.descendants(worker.pid), [])
+        header, body = self.request(b"FETCH " + job_id)
+        self.assertIn(body, (b"", b"partial"))
+        self.assertEqual(header, f"0 OUTPUT {len(body)}\n".encode())
+        self.assertEqual(self.request(b"CANCEL " + job_id),
+                         (b"1 " + job_id + b" ALREADY FINISHED\n", b""))
+
+    def test_cancel_validates_unknown_and_malformed_ids(self):
+        self.assertEqual(self.request(b"CANCEL T5-999"), (b"2 T5-999 UNKNOWN\n", b""))
+        self.assertEqual(self.request(b"CANCEL"), (b"4 ERR bad request\n", b""))
+        self.assertEqual(self.request(b"CANCEL T5-1 extra"), (b"4 ERR bad request\n", b""))
+
+    def test_timeout_handles_closed_and_continuously_filled_output_pipes(self):
+        worker = self.start_real_worker(2)
+        ids = [self.submit_command("exec 1>&- 2>&-; sleep 100", 1),
+               self.submit_command("yes x", 1)]
+        for job_id in ids:
+            self.assertEqual(self.wait_done(job_id, 3), b"0 " + job_id + b" KILLED TIMEOUT\n")
+        self.assertEqual(self.descendants(worker.pid), [])
+        header, body = self.request(b"FETCH " + ids[1])
+        self.assertEqual(header, b"0 OUTPUT 65536\n")
+        self.assertEqual(len(body), 65536)
+
     @staticmethod
     def descendants(parent):
         processes = {}
@@ -465,7 +513,7 @@ class ServerResultsTest(unittest.TestCase):
         worker.sendall(b"RESULT " + next_id + b" DONE 0 0\n")
         self.wait_for(self.stdout, b"job " + next_id + b" finished: DONE 0\n")
 
-    def test_queued_status_fetch_unknown_ids_and_cancel_stub(self):
+    def test_queued_status_fetch_unknown_ids_and_cancellation(self):
         header, _ = self.request(b"SUBMIT 5 0 echo hello")
         job_id = header.rstrip().split()[1]
         self.assertEqual(self.request(b"STATUS " + job_id),
@@ -480,7 +528,10 @@ class ServerResultsTest(unittest.TestCase):
             self.assertEqual(self.request(b"FETCH " + bad),
                              (b"2 " + bad + b" UNKNOWN\n", b""))
         self.assertEqual(self.request(b"CANCEL " + job_id),
-                         (b"4 ERR not implemented\n", b""))
+                         (b"0 " + job_id + b" CANCELLED\n", b""))
+        self.assertEqual(self.request(b"FETCH " + job_id), (b"0 OUTPUT 0\n", b""))
+        self.assertEqual(self.request(b"CANCEL " + job_id),
+                         (b"1 " + job_id + b" ALREADY FINISHED\n", b""))
 
     def test_status_and_fetch_reject_bad_request_arity(self):
         for word in (b"STATUS", b"FETCH"):

@@ -86,6 +86,7 @@ typedef struct Task {
     char command[MAX_COMMAND + 1];
     long timeout;
     int executing;
+    RunnerControl control;
     struct Task *next;
 } Task;
 
@@ -119,8 +120,7 @@ static int send_result(const char *id, const struct job_result *result)
 static void *execute_task(void *argument)
 {
     Task *task = argument;
-    /* Timeout support is added in the next milestone. */
-    struct job_result result = run_job(task->command);
+    struct job_result result = run_job_controlled(task->command, task->timeout, &task->control);
     pthread_mutex_lock(&tasks_lock);
     task->executing = 0;
     running_jobs--; /* Free capacity before the server can receive RESULT. */
@@ -130,6 +130,7 @@ static void *execute_task(void *argument)
     Task **link = &tasks;
     while (*link != task) link = &(*link)->next;
     *link = task->next;
+    runner_control_destroy(&task->control);
     free(task);
     task_count--;
     pthread_cond_broadcast(&tasks_changed);
@@ -145,6 +146,12 @@ static void start_task(const char *id, long timeout, const char *command)
         send_result(id, &result);
         return;
     }
+    if (runner_control_init(&task->control) == -1) {
+        free(task);
+        struct job_result result = { .kind = JOB_ERROR };
+        send_result(id, &result);
+        return;
+    }
     memcpy(task->id, id, strlen(id) + 1);
     memcpy(task->command, command, strlen(command) + 1);
     task->timeout = timeout;
@@ -156,6 +163,7 @@ static void start_task(const char *id, long timeout, const char *command)
     if (stopping || running_jobs >= capacity || duplicate) {
         pthread_mutex_unlock(&tasks_lock);
         fprintf(stderr, "worker: rejecting duplicate or excess RUN\n");
+        runner_control_destroy(&task->control);
         free(task);
         return;
     }
@@ -170,6 +178,7 @@ static void start_task(const char *id, long timeout, const char *command)
         running_jobs--;
         task_count--;
         pthread_mutex_unlock(&tasks_lock);
+        runner_control_destroy(&task->control);
         free(task);
         fprintf(stderr, "worker: pthread_create: %s\n", strerror(error));
         struct job_result result = { .kind = JOB_ERROR };
@@ -232,6 +241,14 @@ int main(int argc, char *argv[])
         if (n > 0 && line[n - 1] == '\r') line[--n] = '\0';
         char *rest = strchr(line, ' ');
         if (rest) *rest++ = '\0';
+        if (strcmp(line, "CANCEL") == 0) {
+            pthread_mutex_lock(&tasks_lock);
+            for (Task *task = tasks; task; task = task->next)
+                if (rest && task->executing && strcmp(task->id, rest) == 0)
+                    runner_request_stop(&task->control, RUN_STOP_CANCEL);
+            pthread_mutex_unlock(&tasks_lock);
+            continue;
+        }
         if (strcmp(line, "RUN") != 0) continue;
         char *id, *command;
         long job_timeout;
@@ -243,6 +260,8 @@ int main(int argc, char *argv[])
     }
     pthread_mutex_lock(&tasks_lock);
     stopping = 1;
+    for (Task *task = tasks; task; task = task->next)
+        if (task->executing) runner_request_stop(&task->control, RUN_STOP_SIGNAL);
     while (task_count > 0) pthread_cond_wait(&tasks_changed, &tasks_lock);
     pthread_mutex_unlock(&tasks_lock);
     close(server_fd);

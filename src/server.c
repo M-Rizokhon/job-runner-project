@@ -20,6 +20,7 @@ static Scheduler scheduler;
 /* Serializes dispatch order without blocking other threads' table access. */
 static pthread_mutex_t dispatch_lock = PTHREAD_MUTEX_INITIALIZER;
 static void dispatch_pending(void);
+static int finish_cancelled_locked(Job *job);
 /* Protects jobs, all worker fields except send_lock, and dispatch reservations.
  * Never hold this mutex across recv/read_line/read_exact or a FETCH file read.
  * Job objects and immutable request fields remain alive until server shutdown.
@@ -41,6 +42,7 @@ static void lose_worker(int id)
     for (size_t i = 0; i < jobs.count; i++) {
         Job *job = jobs.items[i];
         if (job->state == JOB_STATE_RUNNING && job->worker_id == id) {
+            if (job->cancel_requested && finish_cancelled_locked(job) == 0) continue;
             if (set_state(job, JOB_STATE_QUEUED, NULL) == -1)
                 perror("server: requeueing job");
             else fprintf(stderr, "server: job %s returned to QUEUED; worker disconnected\n", job->id);
@@ -98,6 +100,26 @@ static int publish_output(const Job *job, const char *temporary)
     return synced;
 }
 
+/* Caller holds table_lock. Used for queued cancellation or a lost worker.
+ * Even a cancellation with no bytes must publish an empty output file first.
+ */
+static int finish_cancelled_locked(Job *job)
+{
+    char temporary[128];
+    if (prepare_output(job, "", 0, temporary) == -1) return -1;
+    if (publish_output(job, temporary) == -1) {
+        int saved = errno;
+        unlink(temporary);
+        errno = saved;
+        return -1;
+    }
+    if (set_state(job, JOB_STATE_CANCELLED, NULL) == -1) return -1;
+    char text[128];
+    if (status_text(job, text, sizeof text) > 0)
+        printf("job %s finished: %s\n", job->id, strchr(text, ' ') + 1);
+    return 0;
+}
+
 /* Reads outside table_lock. One connection thread owns each RESULT stream. */
 static int receive_result(int fd, int worker_id)
 {
@@ -152,14 +174,18 @@ static int receive_result(int fd, int worker_id)
         return 0; /* Body was consumed, preserving the next header boundary. */
     }
     char temporary[128] = "";
-    int saved_output = state != JOB_STATE_QUEUED &&
-        prepare_output(job, output, (size_t)body_length, temporary) == 0;
+    int saved_output = prepare_output(job, output, (size_t)body_length, temporary) == 0;
     if (state != JOB_STATE_QUEUED && !saved_output) perror("server: saving output");
 
     char status[128] = "";
     pthread_mutex_lock(&table_lock);
     Worker *worker = scheduler_find_worker(&scheduler, worker_id);
     if (worker && job->state == JOB_STATE_RUNNING && job->worker_id == worker_id) {
+        if (job->cancel_requested) {
+            state = JOB_STATE_CANCELLED;
+            result.reason = KILL_NONE;
+            result.number = 0;
+        }
         if (state == JOB_STATE_QUEUED || !saved_output || publish_output(job, temporary) == -1) {
             if (saved_output) perror("server: publishing output");
             if (set_state(job, JOB_STATE_QUEUED, NULL) == -1) perror("server: requeueing job");
@@ -399,6 +425,61 @@ unavailable:
     reply(fd, "4 ERR output unavailable\n");
 }
 
+static void handle_cancel(int fd, const char *id)
+{
+    if (!valid_id_argument(fd, id)) return;
+    /* RUN must be sent before CANCEL for a freshly reserved job. */
+    pthread_mutex_lock(&dispatch_lock);
+    pthread_mutex_lock(&table_lock);
+    Job *job = find_job(&jobs, id);
+    if (job == NULL || job_finished(job)) {
+        int code = job ? 1 : 2;
+        pthread_mutex_unlock(&table_lock);
+        pthread_mutex_unlock(&dispatch_lock);
+        reply_id_message(fd, code, id, job ? "ALREADY FINISHED" : "UNKNOWN");
+        return;
+    }
+    if (job->state == JOB_STATE_QUEUED) {
+        int completed = finish_cancelled_locked(job);
+        pthread_mutex_unlock(&table_lock);
+        pthread_mutex_unlock(&dispatch_lock);
+        if (completed == 0) reply_id_message(fd, 0, id, "CANCELLED");
+        else { perror("server: cancelling queued job"); reply(fd, "4 ERR cannot cancel\n"); }
+        dispatch_pending();
+        return;
+    }
+    int worker_id = job->worker_id;
+    Worker *worker = scheduler_find_worker(&scheduler, worker_id);
+    int socket_fd = worker ? fcntl(worker->socket_fd, F_DUPFD_CLOEXEC, 0) : -1;
+    if (socket_fd == -1) {
+        pthread_mutex_unlock(&table_lock);
+        pthread_mutex_unlock(&dispatch_lock);
+        reply(fd, "4 ERR worker unavailable\n");
+        return;
+    }
+    job->cancel_requested = 1;
+    pthread_mutex_unlock(&table_lock);
+    char message[80];
+    int length = snprintf(message, sizeof message, "CANCEL %s\n", id);
+    pthread_mutex_lock(&worker->send_lock);
+    int sent = send_all(socket_fd, message, (size_t)length);
+    pthread_mutex_unlock(&worker->send_lock);
+    close(socket_fd);
+    if (sent == -1) {
+        pthread_mutex_lock(&table_lock);
+        lose_worker(worker_id);
+        int cancelled = job->state == JOB_STATE_CANCELLED;
+        pthread_mutex_unlock(&table_lock);
+        pthread_mutex_unlock(&dispatch_lock);
+        if (cancelled) reply_id_message(fd, 0, id, "CANCELLED");
+        else reply(fd, "4 ERR cannot cancel\n");
+    } else {
+        pthread_mutex_unlock(&dispatch_lock);
+        reply_id_message(fd, 0, id, "CANCELLED");
+    }
+    dispatch_pending();
+}
+
 /* The detached connection thread owns fd, including a worker's RESULT loop. */
 static int handle_connection(int fd)
 {
@@ -447,7 +528,7 @@ static int handle_connection(int fd)
     if (strcmp(line, "SUBMIT") == 0) handle_submit(fd, rest);
     else if (strcmp(line, "STATUS") == 0) handle_status(fd, rest);
     else if (strcmp(line, "FETCH") == 0) handle_fetch(fd, rest);
-    else if (strcmp(line, "CANCEL") == 0) reply(fd, "4 ERR not implemented\n");
+    else if (strcmp(line, "CANCEL") == 0) handle_cancel(fd, rest);
     else reply(fd, "4 ERR unknown command\n");
     return 0;
 }
