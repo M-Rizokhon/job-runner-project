@@ -3,6 +3,20 @@
 A C job runner for the Operating Systems course. The client submits commands,
 the server tracks jobs and stores output, and the worker executes commands.
 
+## Team 5 and component ownership
+
+Team leader: **Raximjonov Muxammad -Rizoxon**, who also owns Worker and limits.
+These are the team's current declarations, supplied by the team leader.
+
+| Component | Owner |
+| --- | --- |
+| Protocol and client | Jonibek Sharipov |
+| Scheduler and policy | Kamronbek Sheraliyev |
+| Worker and limits | Raximjonov Muxammad -Rizoxon |
+| Durability and recovery | Asliddin Tursunov |
+| Operations and report | Orzubek Rustamov |
+| Testing and load | Sardorbek Qamchibekov |
+
 Build with `make`. Executables are created in the project root. The Makefile
 links `jobs.c` into the server only; the worker uses `runner.c` for execution.
 `test_job` is the standalone command-execution demo (`make test_job`).
@@ -84,7 +98,7 @@ Before lookup, the server rejects IDs over 63 bytes or outside ASCII letters,
 digits, and hyphens with `4 ERR bad id`. Other unissued IDs receive an ID-bearing
 UNKNOWN reply, so oversized or unsafe text is never echoed unchecked.
 
-## Limits and planned journal format
+## Limits and journal format
 
 `MAX_COMMAND` is **2048 bytes**, excluding its NUL terminator. Commands cannot
 contain CR or LF. SUBMIT rejects larger commands with `4 ERR command too long`.
@@ -104,19 +118,34 @@ and quotes are preserved. `serialize_state` produces the STATE record. State is
 one of the five uppercase names; reason is NONE, TIMEOUT, or SIGNAL; worker is
 -1 when unassigned. Times are epoch seconds, with 0 for a time not yet set.
 Both serializers reject insufficient buffers and records exceeding 4095 bytes.
-The future `journal_append` owns the newline delimiter; it must not receive an
+The instructor's unchanged `src/journal.h` owns the newline delimiter; `journal_append` must not receive an
 already newline-terminated record.
 
-**Journal writing and restart recovery are not implemented yet.** Part 2 must
-replay records and restore the highest issued counter (including jobs no longer
-retained) through `jobs_restore_counter` before accepting submissions. The
-counter cannot decrease or wrap. `set_state` prepares a proposed job copy with
-the new state, result fields, assignment, and timestamps before committing it.
-Part 2 must serialize that copy and append it successfully before replacing the
-real job, so failed journaling changes nothing in memory. Initial creation must
-record SUBMIT before STATE, and replay must not append records again.
-Currently the table/counter are lost on restart,
-although output files remain; start fresh test runs in a separate directory.
+`persistence.c` uses the supplied journal API. It locks `jobs.log` before
+`journal_open` repairs its incomplete tail, marks descriptors close-on-exec,
+and reads complete records with `journal_read_open` / `journal_next` /
+`journal_read_close`. Unrecognized records are logged and skipped without
+mutating the table. Actual read or allocation failures abort startup. Valid
+records restore their explicit IDs, including gaps, and the highest issued
+counter. Replayed records are not appended again. Recovered RUNNING jobs are
+journalled back to QUEUED before the server accepts requests.
+
+`set_state` prepares a proposed job copy, then the persistence callback calls
+`journal_append` before committing it. Initial creation writes SUBMIT before
+exposing or acknowledging the job; completed output is saved and synced before
+the terminal state is journalled. Failed changes are not published in memory.
+The instructor header is kept unchanged: the adapter repairs and syncs a failed
+append before retrying an interruption or one short write. If repair fails or
+cannot be synced, further state changes are rejected until restart; STATUS and
+FETCH can still read previously committed information. The server logs this
+condition rather than acknowledging jobs into an uncertain journal.
+
+A separate guard descriptor holds the exclusive journal lock for the server's
+lifetime, including tail repair; it is a fixed descriptor, not a per-job leak.
+Both descriptors are closed after all connection threads stop. Restart the
+server in the same working directory to retain `jobs.log` and `out/`. Interrupted
+jobs run again from the beginning, so commands with external side effects can
+repeat them. Queued aging credit currently starts over after recovery.
 `out/` and `jobs.log` are ignored by Git.
 
 ## Timeouts and cancellation
@@ -146,6 +175,10 @@ keeps reading RUN and CANCEL. The server's locks are always taken in this order:
 3. `table_lock`: the job table, worker table, and ID counter. It is never held
    while reading from or writing to a socket.
 
+The server logs accepted connections, durable job acceptance, dispatch, and
+completion. If captured output has no final newline, the human log gets a
+separator before its next event; the saved file and FETCH response do not.
+
 ## Tests
 
 ```sh
@@ -153,17 +186,24 @@ make test
 ```
 
 `tests/test_all.sh` runs the 13 official rows of the project handout on Linux, in
-about one minute. Give row numbers to run only some of them:
+about two minutes. Give row numbers to run only some of them:
 
 ```sh
 bash tests/test_all.sh
 bash tests/test_all.sh 5 7
 ```
 
-Row 13 (crash recovery) fails until the journal is implemented.
+Row 13 checks journal-based crash recovery. The suite checks all eight clients
+against one 25-second deadline and keeps the silent connection open for at least
+ten seconds. It uses temporary journals and output directories.
 
 `test_jobs` tests the table without networking: pointer stability through growth,
 IDs/overflow, timestamps, state guards, status formatting, and serialization.
 Python integration tests use temporary working directories and local sockets.
 They cover raw protocol failures, file-backed output and write failures, client
 exit codes and binary framing, and a real client/server/worker workflow.
+`tests/test_persistence.py` additionally covers unknown and malformed journal
+records, explicit recovered IDs, torn tails, replay interruptions/read errors,
+and failed append/repair handling. Its I/O fault wrappers are linked only into
+the test server; production binaries contain no fault-injection hooks. A
+checksum test protects the instructor header supplied for this version.
