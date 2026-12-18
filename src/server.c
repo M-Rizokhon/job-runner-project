@@ -12,10 +12,12 @@
 #include <pthread.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include "net_utils.h"
 #include "jobs.h"
 #include "scheduler.h"
 #include <sys/time.h>
+#include <time.h>
 
 typedef struct Connection {
     int fd;
@@ -25,7 +27,8 @@ typedef struct Connection {
 static Connection *connections;
 static size_t connection_count;
 static pthread_cond_t connections_changed = PTHREAD_COND_INITIALIZER;
-static volatile sig_atomic_t stop_requested;
+/* Set by the signal handler, read by other threads: must be a lock-free atomic. */
+static atomic_int stop_requested;
 static int signal_pipe[2] = { -1, -1 };
 static Jobs jobs;
 static Scheduler scheduler;
@@ -39,6 +42,9 @@ static int finish_cancelled_locked(Job *job);
  * before I/O: even unchanged request fields are rewritten by set_state's commit.
  */
 static pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Used with table_lock. Rung whenever a RUNNING job may have stopped. */
+static pthread_cond_t job_stopped = PTHREAD_COND_INITIALIZER;
+#define CANCEL_WAIT_SECONDS 5
 
 static void termination_signal(int signal_number)
 {
@@ -73,6 +79,7 @@ static void lose_worker(int id)
             else fprintf(stderr, "server: job %s returned to QUEUED; worker disconnected\n", job->id);
         }
     }
+    pthread_cond_broadcast(&job_stopped);
 }
 
 /* Complete and sync a temporary file before publishing it as out/<id>. */
@@ -225,6 +232,7 @@ static int receive_result(int fd, int worker_id)
             perror("server: formatting status");
         }
         scheduler_release(&scheduler, worker_id);
+        pthread_cond_broadcast(&job_stopped);
     }
     pthread_mutex_unlock(&table_lock);
     if (temporary[0]) unlink(temporary);
@@ -500,18 +508,26 @@ static void handle_cancel(int fd, const char *id)
     int sent = send_all(socket_fd, message, (size_t)length);
     pthread_mutex_unlock(&worker->send_lock);
     close(socket_fd);
-    if (sent == -1) {
-        pthread_mutex_lock(&table_lock);
-        lose_worker(worker_id);
-        int cancelled = job->state == JOB_STATE_CANCELLED;
-        pthread_mutex_unlock(&table_lock);
-        pthread_mutex_unlock(&dispatch_lock);
-        if (cancelled) reply_id_message(fd, 0, id, "CANCELLED");
-        else reply(fd, "4 ERR cannot cancel\n");
-    } else {
-        pthread_mutex_unlock(&dispatch_lock);
-        reply_id_message(fd, 0, id, "CANCELLED");
-    }
+    pthread_mutex_lock(&table_lock);
+    if (sent == -1) lose_worker(worker_id);
+    /* Never sleep holding dispatch_lock: other clients must still be served. */
+    pthread_mutex_unlock(&dispatch_lock);
+
+    /* Answer only after the job has really stopped, so that a STATUS sent right
+     * after this reply cannot still say RUNNING. cond_wait gives table_lock back
+     * while it sleeps. The time limit protects us from a worker that hangs.
+     */
+    struct timespec limit;
+    clock_gettime(CLOCK_REALTIME, &limit);
+    limit.tv_sec += CANCEL_WAIT_SECONDS;
+    int wait_error = 0;
+    while (job->state == JOB_STATE_RUNNING && job->cancel_requested && wait_error == 0)
+        wait_error = pthread_cond_timedwait(&job_stopped, &table_lock, &limit);
+    int cancelled = job->state == JOB_STATE_CANCELLED;
+    pthread_mutex_unlock(&table_lock);
+
+    if (cancelled) reply_id_message(fd, 0, id, "CANCELLED");
+    else reply(fd, "4 ERR cancel not confirmed\n");
     dispatch_pending();
 }
 

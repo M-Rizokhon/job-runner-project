@@ -27,10 +27,10 @@ positive uint64 decimal n; the configured team is currently 5.
 0 <id> DONE <exit_code>\n
 0 <id> KILLED TIMEOUT\n
 0 <id> KILLED SIGNAL <signal>\n
-0 <id> CANCELLED\n
+0 <id> CANCELLED\n               # also the successful CANCEL reply
 0 OUTPUT <len>\n                 # FETCH: followed by exactly len bytes
 1 <id> NOT FINISHED\n
-1 <id> ALREADY FINISHED\n        # reserved for future cancellation
+1 <id> ALREADY FINISHED\n        # CANCEL of a finished job
 2 <id> UNKNOWN\n
 4 ERR bad request\n
 4 ERR bad id\n
@@ -40,7 +40,9 @@ positive uint64 decimal n; the configured team is currently 5.
 No newline is added after a FETCH body. Length zero sends only the header.
 DONE, KILLED, and CANCELLED count as finished. Missing/unreadable or corrupted
 output files return `4 ERR output unavailable` before sending a success header.
-CANCEL currently returns `4 ERR not implemented`.
+CANCEL of a RUNNING job is answered only after its worker reports that the job
+stopped, or disconnects. After 5 seconds without that, the reply is
+`4 ERR cancel not confirmed`.
 
 The client exits with the reply code; cannot-connect is local code 3 and
 usage/protocol/transport errors use 4. Successful line replies go to stdout;
@@ -50,7 +52,7 @@ it prints `<id> NOT FINISHED` to stderr and leaves stdout empty. FETCH UNKNOWN
 (code 2) prints `<id> UNKNOWN` to stdout. Successful FETCH prints only raw
 output bytes. Code 3 is local-only and is not a valid server reply.
 
-STATUS and FETCH require exactly one nonempty ID argument. Missing or extra
+STATUS, FETCH, and CANCEL require exactly one nonempty ID argument. Missing or extra
 arguments return `4 ERR bad request`. IDs longer than 63 bytes or containing
 characters other than ASCII letters, digits, and hyphens return `4 ERR bad id`.
 Safe, bounded IDs that were never issued (including wrong-team or overflowing
@@ -80,8 +82,9 @@ The server saves output completely before recording DONE, KILLED, or CANCELLED.
 
 ```text
 RUN <id> <timeout> <command...>\n
-CANCEL <id>\n                    # reserved for the cancellation phase
+CANCEL <id>\n                    # kill the job and send its RESULT
 ```
 
-The worker currently executes jobs sequentially; timeout is parsed but not yet
-enforced. One server worker connection is retained, with newcomers replacing it.
+The worker runs up to K jobs at once and enforces each timeout. Up to 32 workers
+may be connected. A CANCEL for a job that already ended is ignored, because its
+RESULT is already on the way.
