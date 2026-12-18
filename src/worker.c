@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <limits.h>
@@ -8,6 +9,10 @@
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <signal.h>
+#include <poll.h>
+#include <fcntl.h>
+#include <errno.h>
 
 /*
  * Parse the portion after "RUN ".
@@ -95,7 +100,51 @@ static pthread_cond_t tasks_changed = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t send_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_attr_t task_attributes;
 static Task *tasks;
-static int running_jobs, task_count, capacity, stopping, server_fd;
+static int running_jobs, task_count, capacity, stopping;
+static int server_fd = -1;
+static volatile sig_atomic_t stop_requested;
+static int signal_pipe[2] = { -1, -1 };
+
+static void termination_signal(int signal_number)
+{
+    (void)signal_number;
+    int saved = errno;
+    stop_requested = 1;
+    if (signal_pipe[1] != -1) {
+        char byte = 1;
+        (void)write(signal_pipe[1], &byte, 1);
+    }
+    errno = saved;
+}
+
+/* A signal must interrupt even a peer stalled in the middle of a header. */
+static ssize_t read_server_line(char *line, size_t size)
+{
+    size_t used = 0;
+    while (used < size - 1) {
+        if (stop_requested) return -2;
+        struct pollfd descriptors[2] = {
+            { .fd = server_fd, .events = POLLIN },
+            { .fd = signal_pipe[0], .events = POLLIN }
+        };
+        int ready = poll(descriptors, 2, -1);
+        if (ready == -1) { if (errno == EINTR) continue; return -1; }
+        if (stop_requested || descriptors[1].revents) return -2;
+        char byte;
+        ssize_t n = recv(server_fd, &byte, 1, MSG_DONTWAIT);
+        if (n == -1 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (n == -1) return -1;
+        if (n == 0) {
+            if (used == 0) return 0;
+            errno = ECONNRESET;
+            return -1;
+        }
+        line[used++] = byte;
+        if (byte == '\n') { line[used] = '\0'; return (ssize_t)used; }
+    }
+    errno = EMSGSIZE;
+    return -1;
+}
 
 /* Covers the whole frame: no other thread can interleave header/body bytes. */
 static int send_result(const char *id, const struct job_result *result)
@@ -191,45 +240,48 @@ static void start_task(const char *id, long timeout, const char *command)
 int main(int argc, char *argv[])
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
+    int exit_code = EXIT_FAILURE, attributes_ready = 0;
+    if (pipe2(signal_pipe, O_CLOEXEC | O_NONBLOCK) == -1) return EXIT_FAILURE;
+    struct sigaction action = { .sa_handler = termination_signal };
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGTERM, &action, NULL) == -1 || sigaction(SIGINT, &action, NULL) == -1)
+        goto cleanup;
     long port, k = 1;
     if ((argc != 3 && argc != 4) || parse_long(argv[2], &port) == -1 ||
         port < 1 || port > 65535 ||
         (argc == 4 && (parse_long(argv[3], &k) == -1 || k < 1 || k > MAX_WORKER_K))) {
         fprintf(stderr, "Usage: %s <host> <port> [K]\n", argv[0]);
-        return EXIT_FAILURE;
+        goto cleanup;
     }
     capacity = (int)k;
-    if (pthread_attr_init(&task_attributes) != 0) return EXIT_FAILURE;
+    if (pthread_attr_init(&task_attributes) != 0) goto cleanup;
+    attributes_ready = 1;
     if (pthread_attr_setdetachstate(&task_attributes, PTHREAD_CREATE_DETACHED) != 0)
-        return EXIT_FAILURE;
+        goto cleanup;
     server_fd = connect_to(argv[1], (int)port);
     if (server_fd == -1) {
         perror("worker: connect");
-        pthread_attr_destroy(&task_attributes);
-        return EXIT_FAILURE;
+        goto cleanup;
     }
     struct timeval timeout = { .tv_sec = 1 };
     if (setsockopt(server_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout) == -1) {
-        close(server_fd);
-        pthread_attr_destroy(&task_attributes);
-        return EXIT_FAILURE;
+        goto cleanup;
     }
     char hello[64];
     int length = snprintf(hello, sizeof hello, "WORKER %d\n", capacity);
     if (length < 0 || (size_t)length >= sizeof hello ||
         send_all(server_fd, hello, (size_t)length) == -1) {
         perror("worker: hello");
-        close(server_fd);
-        pthread_attr_destroy(&task_attributes);
-        return EXIT_FAILURE;
+        goto cleanup;
     }
     printf("worker: connected to %s:%ld, K=%d\n", argv[1], port, capacity);
-    int exit_code = EXIT_SUCCESS;
+    exit_code = EXIT_SUCCESS;
     char line[PROTOCOL_LINE_SIZE];
     for (;;) {
-        ssize_t n = read_line(server_fd, line, sizeof line);
+        ssize_t n = read_server_line(line, sizeof line);
         if (n <= 0) {
-            if (n == -1) { perror("worker: read_line"); exit_code = EXIT_FAILURE; }
+            if (n == -2) printf("worker: shutting down\n");
+            else if (n == -1) { perror("worker: read_line"); exit_code = EXIT_FAILURE; }
             else printf("worker: server closed the connection\n");
             break;
         }
@@ -264,7 +316,10 @@ int main(int argc, char *argv[])
         if (task->executing) runner_request_stop(&task->control, RUN_STOP_SIGNAL);
     while (task_count > 0) pthread_cond_wait(&tasks_changed, &tasks_lock);
     pthread_mutex_unlock(&tasks_lock);
-    close(server_fd);
-    pthread_attr_destroy(&task_attributes);
+cleanup:
+    if (server_fd != -1) close(server_fd);
+    if (attributes_ready) pthread_attr_destroy(&task_attributes);
+    close(signal_pipe[0]);
+    close(signal_pipe[1]);
     return exit_code;
 }

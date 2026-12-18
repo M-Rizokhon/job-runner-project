@@ -42,27 +42,428 @@ M1 acceptance: eight sleep-2 submits returned in 0.011s; RUNNING visible
 
 Exit: 0
 
-
 MILESTONE 2: FIFO scheduler and stable worker identities
-Files: src/scheduler.c, src/scheduler.h, src/server.c, Makefile, tests/test_jobs.c, tests/test_server_results.py
-Commands: make all test_jobs CFLAGS='-Wall -Wextra -Werror'; ./test_jobs; python3 -B -m unittest discover -s tests -v
-Final output: jobs and scheduler tests passed; Ran 28 tests in 28.302s; OK
+Files: src/scheduler.c, src/scheduler.h, src/server.c, Makefile,
+       tests/test_jobs.c, tests/test_server_results.py
+Initial full run: 14 failures/1 error from old fixtures leaving queued jobs behind;
+updated fixtures to drain FIFO retries, and corrected the worker-slot test's setup.
+Real K=2 execution deferred to milestone 3; server K=2 reservation tested with sockets.
+
+$ make all test_jobs CFLAGS='-Wall -Wextra -Werror' && ./test_jobs
+make: Nothing to be done for 'all'.
+cc  -Wall -Wextra -Werror -pthread -Isrc tests/test_jobs.c \
+	src/jobs.c \
+	src/scheduler.c   -o test_jobs
+T5-1 QUEUED
+T5-1 RUNNING
+T5-1 DONE 7
+T5-2 KILLED TIMEOUT
+T5-3 KILLED SIGNAL 9
+T5-4 CANCELLED
+STATE T5-3 KILLED SIGNAL 9 -1 0 1797595621 1797595621 1797595621
+jobs and scheduler tests passed
+
+Exit: 0
+
+$ python3 -B -m unittest discover -s tests -v
+test_bad_fetch_headers_and_truncated_bodies_are_protocol_errors (test_client.ClientTest.test_bad_fetch_headers_and_truncated_bodies_are_protocol_errors) ... ok
+test_cannot_connect_uses_exact_message_and_code_three (test_client.ClientTest.test_cannot_connect_uses_exact_message_and_code_three) ... ok
+test_code_three_is_not_a_server_reply (test_client.ClientTest.test_code_three_is_not_a_server_reply) ... ok
+test_fetch_binary_empty_and_maximum_output (test_client.ClientTest.test_fetch_binary_empty_and_maximum_output) ... ok
+test_fetch_reply_routing_and_spec_codes (test_client.ClientTest.test_fetch_reply_routing_and_spec_codes) ... ok
+test_ordinary_reply_codes_one_and_two_use_stdout (test_client.ClientTest.test_ordinary_reply_codes_one_and_two_use_stdout) ... ok
+test_submit_and_status_use_line_replies (test_client.ClientTest.test_submit_and_status_use_line_replies) ... ok
+test_usage_and_command_errors_are_code_four_before_connecting (test_client.ClientTest.test_usage_and_command_errors_are_code_four_before_connecting) ... ok
+test_command_limit_validation_and_table_growth (test_server_results.ServerResultsTest.test_command_limit_validation_and_table_growth) ... ok
+test_disconnects_during_header_or_body_requeue (test_server_results.ServerResultsTest.test_disconnects_during_header_or_body_requeue) ... ok
+test_eight_clients_reply_promptly_and_running_status_is_visible (test_server_results.ServerResultsTest.test_eight_clients_reply_promptly_and_running_status_is_visible) ... ok
+test_malformed_results_disconnect_and_requeue_without_reading_body (test_server_results.ServerResultsTest.test_malformed_results_disconnect_and_requeue_without_reading_body) ... ok
+test_missing_or_truncated_output_returns_error_before_header (test_server_results.ServerResultsTest.test_missing_or_truncated_output_returns_error_before_header) ... ok
+test_no_worker_stays_queued_and_server_accepts_again (test_server_results.ServerResultsTest.test_no_worker_stays_queued_and_server_accepts_again) ... ok
+test_output_write_failure_never_marks_finished (test_server_results.ServerResultsTest.test_output_write_failure_never_marks_finished) ... ok
+test_queued_status_fetch_unknown_ids_and_cancel_stub (test_server_results.ServerResultsTest.test_queued_status_fetch_unknown_ids_and_cancel_stub) ... ok
+test_real_client_and_worker_workflow (test_server_results.ServerResultsTest.test_real_client_and_worker_workflow) ... ok
+test_result_kinds_binary_output_and_worker_reuse (test_server_results.ServerResultsTest.test_result_kinds_binary_output_and_worker_reuse) ... ok
+test_scheduler_fifo_capacity_and_result_ownership (test_server_results.ServerResultsTest.test_scheduler_fifo_capacity_and_result_ownership) ... ok
+test_scheduler_k1_runs_three_sleep3_jobs_serially (test_server_results.ServerResultsTest.test_scheduler_k1_runs_three_sleep3_jobs_serially) ... ok
+test_silent_connection_does_not_block_clients (test_server_results.ServerResultsTest.test_silent_connection_does_not_block_clients) ... ok
+test_status_and_fetch_reject_bad_request_arity (test_server_results.ServerResultsTest.test_status_and_fetch_reject_bad_request_arity) ... ok
+test_status_and_fetch_reject_unsafe_or_oversized_ids (test_server_results.ServerResultsTest.test_status_and_fetch_reject_unsafe_or_oversized_ids) ... ok
+test_team_twelve_override_matches_unknown_id_spec_example (test_server_results.ServerResultsTest.test_team_twelve_override_matches_unknown_id_spec_example) ... ok
+test_unknown_id_cli_output_matches_spec (test_server_results.ServerResultsTest.test_unknown_id_cli_output_matches_spec) ... ok
+test_worker_error_requeues_without_a_sixth_state (test_server_results.ServerResultsTest.test_worker_error_requeues_without_a_sixth_state) ... ok
+test_worker_limit_and_non_repeating_ids_on_slot_reuse (test_server_results.ServerResultsTest.test_worker_limit_and_non_repeating_ids_on_slot_reuse) ... ok
+test_worker_loss_requeues_oldest_job_before_newer_submissions (test_server_results.ServerResultsTest.test_worker_loss_requeues_oldest_job_before_newer_submissions) ... ok
+
+----------------------------------------------------------------------
+Ran 28 tests in 28.302s
+
+OK
 M1 acceptance: eight sleep-2 submits returned in 0.007s; RUNNING visible
 M2 acceptance: K=1 three sleep-3 jobs finished in 9.132s; max sleepers=1
-Initial run exposed old fixture assumptions (14 failures, 1 error); fixtures corrected for FIFO redispatch.
-Real K=2 execution deferred to milestone 3; K=2 reservations verified with simulated workers.
 
-MILESTONE 3: concurrent worker and close-on-exec pipes
+Exit: 0
+
+MILESTONE 3: concurrent worker and descriptor isolation
 Files: src/worker.c, src/runner.c, tests/test_server_results.py
-Commands: make all test_job CFLAGS='-Wall -Wextra -Werror'; ./test_job 'printf hello; exit 7'; python3 -B -m unittest discover -s tests -v
-Outputs: warning-free build; helloDONE 7; Ran 32 tests in 36.741s; OK
+$ make all test_job CFLAGS='-Wall -Wextra -Werror'
+Output: worker and test_job compiled without warnings.
+$ ./test_job 'printf hello; exit 7'
+helloDONE 7
+
+$ python3 -B -m unittest discover -s tests -v
+test_bad_fetch_headers_and_truncated_bodies_are_protocol_errors (test_client.ClientTest.test_bad_fetch_headers_and_truncated_bodies_are_protocol_errors) ... ok
+test_cannot_connect_uses_exact_message_and_code_three (test_client.ClientTest.test_cannot_connect_uses_exact_message_and_code_three) ... ok
+test_code_three_is_not_a_server_reply (test_client.ClientTest.test_code_three_is_not_a_server_reply) ... ok
+test_fetch_binary_empty_and_maximum_output (test_client.ClientTest.test_fetch_binary_empty_and_maximum_output) ... ok
+test_fetch_reply_routing_and_spec_codes (test_client.ClientTest.test_fetch_reply_routing_and_spec_codes) ... ok
+test_ordinary_reply_codes_one_and_two_use_stdout (test_client.ClientTest.test_ordinary_reply_codes_one_and_two_use_stdout) ... ok
+test_submit_and_status_use_line_replies (test_client.ClientTest.test_submit_and_status_use_line_replies) ... ok
+test_usage_and_command_errors_are_code_four_before_connecting (test_client.ClientTest.test_usage_and_command_errors_are_code_four_before_connecting) ... ok
+test_command_limit_validation_and_table_growth (test_server_results.ServerResultsTest.test_command_limit_validation_and_table_growth) ... ok
+test_disconnects_during_header_or_body_requeue (test_server_results.ServerResultsTest.test_disconnects_during_header_or_body_requeue) ... ok
+test_eight_clients_reply_promptly_and_running_status_is_visible (test_server_results.ServerResultsTest.test_eight_clients_reply_promptly_and_running_status_is_visible) ... ok
+test_k2_worker_runs_two_sleep3_jobs_in_parallel (test_server_results.ServerResultsTest.test_k2_worker_runs_two_sleep3_jobs_in_parallel) ... ok
+test_malformed_results_disconnect_and_requeue_without_reading_body (test_server_results.ServerResultsTest.test_malformed_results_disconnect_and_requeue_without_reading_body) ... ok
+test_missing_or_truncated_output_returns_error_before_header (test_server_results.ServerResultsTest.test_missing_or_truncated_output_returns_error_before_header) ... ok
+test_no_worker_stays_queued_and_server_accepts_again (test_server_results.ServerResultsTest.test_no_worker_stays_queued_and_server_accepts_again) ... ok
+test_output_write_failure_never_marks_finished (test_server_results.ServerResultsTest.test_output_write_failure_never_marks_finished) ... ok
+test_parallel_binary_results_and_no_inherited_pipe_delays (test_server_results.ServerResultsTest.test_parallel_binary_results_and_no_inherited_pipe_delays) ... ok
+test_queued_status_fetch_unknown_ids_and_cancel_stub (test_server_results.ServerResultsTest.test_queued_status_fetch_unknown_ids_and_cancel_stub) ... ok
+test_real_client_and_worker_workflow (test_server_results.ServerResultsTest.test_real_client_and_worker_workflow) ... ok
+test_result_kinds_binary_output_and_worker_reuse (test_server_results.ServerResultsTest.test_result_kinds_binary_output_and_worker_reuse) ... ok
+test_scheduler_fifo_capacity_and_result_ownership (test_server_results.ServerResultsTest.test_scheduler_fifo_capacity_and_result_ownership) ... ok
+test_scheduler_k1_runs_three_sleep3_jobs_serially (test_server_results.ServerResultsTest.test_scheduler_k1_runs_three_sleep3_jobs_serially) ... ok
+test_sigkill_worker_requeues_job_for_replacement (test_server_results.ServerResultsTest.test_sigkill_worker_requeues_job_for_replacement) ... ok
+test_silent_connection_does_not_block_clients (test_server_results.ServerResultsTest.test_silent_connection_does_not_block_clients) ... ok
+test_status_and_fetch_reject_bad_request_arity (test_server_results.ServerResultsTest.test_status_and_fetch_reject_bad_request_arity) ... ok
+test_status_and_fetch_reject_unsafe_or_oversized_ids (test_server_results.ServerResultsTest.test_status_and_fetch_reject_unsafe_or_oversized_ids) ... ok
+test_team_twelve_override_matches_unknown_id_spec_example (test_server_results.ServerResultsTest.test_team_twelve_override_matches_unknown_id_spec_example) ... ok
+test_two_workers_share_jobs (test_server_results.ServerResultsTest.test_two_workers_share_jobs) ... ok
+test_unknown_id_cli_output_matches_spec (test_server_results.ServerResultsTest.test_unknown_id_cli_output_matches_spec) ... ok
+test_worker_error_requeues_without_a_sixth_state (test_server_results.ServerResultsTest.test_worker_error_requeues_without_a_sixth_state) ... ok
+test_worker_limit_and_non_repeating_ids_on_slot_reuse (test_server_results.ServerResultsTest.test_worker_limit_and_non_repeating_ids_on_slot_reuse) ... ok
+test_worker_loss_requeues_oldest_job_before_newer_submissions (test_server_results.ServerResultsTest.test_worker_loss_requeues_oldest_job_before_newer_submissions) ... ok
+
+----------------------------------------------------------------------
+Ran 32 tests in 36.741s
+
+OK
+M1 acceptance: eight sleep-2 submits returned in 0.011s; RUNNING visible
 M3 acceptance: K=2 two sleep-3 jobs finished in 3.060s; max sleepers=2
-M2 regression: K=1 three sleep-3 jobs finished in 9.120s; max sleepers=1
-Passed real SIGKILL recovery, two-worker distribution, binary framing, FD baseline, and no-child checks.
+M2 acceptance: K=1 three sleep-3 jobs finished in 9.120s; max sleepers=1
+
+Exit: 0
 
 MILESTONE 4: timeout and cancellation
-Files: src/runner.c, src/runner.h, src/worker.c, src/server.c, src/jobs.c, src/jobs.h, tests/test_server_results.py
-Commands: make all test_job test_jobs CFLAGS='-Wall -Wextra -Werror'; ./test_job 'printf hello; exit 7'; ./test_jobs; python3 -B -m unittest discover -s tests -v
-Outputs: warning-free builds; helloDONE 7; jobs and scheduler tests passed; Ran 36 tests in 40.078s; OK
+Files: src/runner.c, src/runner.h, src/worker.c, src/server.c, src/jobs.c,
+       src/jobs.h, tests/test_server_results.py
+$ make all test_job test_jobs CFLAGS='-Wall -Wextra -Werror'
+Output: warning-free builds.
+$ ./test_job 'printf hello; exit 7'
+helloDONE 7
+$ ./test_jobs
+jobs and scheduler tests passed
+
+$ python3 -B -m unittest discover -s tests -v
+test_bad_fetch_headers_and_truncated_bodies_are_protocol_errors (test_client.ClientTest.test_bad_fetch_headers_and_truncated_bodies_are_protocol_errors) ... ok
+test_cannot_connect_uses_exact_message_and_code_three (test_client.ClientTest.test_cannot_connect_uses_exact_message_and_code_three) ... ok
+test_code_three_is_not_a_server_reply (test_client.ClientTest.test_code_three_is_not_a_server_reply) ... ok
+test_fetch_binary_empty_and_maximum_output (test_client.ClientTest.test_fetch_binary_empty_and_maximum_output) ... ok
+test_fetch_reply_routing_and_spec_codes (test_client.ClientTest.test_fetch_reply_routing_and_spec_codes) ... ok
+test_ordinary_reply_codes_one_and_two_use_stdout (test_client.ClientTest.test_ordinary_reply_codes_one_and_two_use_stdout) ... ok
+test_submit_and_status_use_line_replies (test_client.ClientTest.test_submit_and_status_use_line_replies) ... ok
+test_usage_and_command_errors_are_code_four_before_connecting (test_client.ClientTest.test_usage_and_command_errors_are_code_four_before_connecting) ... ok
+test_cancel_validates_unknown_and_malformed_ids (test_server_results.ServerResultsTest.test_cancel_validates_unknown_and_malformed_ids) ... ok
+test_command_limit_validation_and_table_growth (test_server_results.ServerResultsTest.test_command_limit_validation_and_table_growth) ... ok
+test_disconnects_during_header_or_body_requeue (test_server_results.ServerResultsTest.test_disconnects_during_header_or_body_requeue) ... ok
+test_eight_clients_reply_promptly_and_running_status_is_visible (test_server_results.ServerResultsTest.test_eight_clients_reply_promptly_and_running_status_is_visible) ... ok
+test_k2_worker_runs_two_sleep3_jobs_in_parallel (test_server_results.ServerResultsTest.test_k2_worker_runs_two_sleep3_jobs_in_parallel) ... ok
+test_malformed_results_disconnect_and_requeue_without_reading_body (test_server_results.ServerResultsTest.test_malformed_results_disconnect_and_requeue_without_reading_body) ... ok
+test_missing_or_truncated_output_returns_error_before_header (test_server_results.ServerResultsTest.test_missing_or_truncated_output_returns_error_before_header) ... ok
+test_no_worker_stays_queued_and_server_accepts_again (test_server_results.ServerResultsTest.test_no_worker_stays_queued_and_server_accepts_again) ... ok
+test_output_write_failure_never_marks_finished (test_server_results.ServerResultsTest.test_output_write_failure_never_marks_finished) ... ok
+test_parallel_binary_results_and_no_inherited_pipe_delays (test_server_results.ServerResultsTest.test_parallel_binary_results_and_no_inherited_pipe_delays) ... ok
+test_queued_status_fetch_unknown_ids_and_cancellation (test_server_results.ServerResultsTest.test_queued_status_fetch_unknown_ids_and_cancellation) ... ok
+test_real_client_and_worker_workflow (test_server_results.ServerResultsTest.test_real_client_and_worker_workflow) ... ok
+test_result_kinds_binary_output_and_worker_reuse (test_server_results.ServerResultsTest.test_result_kinds_binary_output_and_worker_reuse) ... ok
+test_running_cancel_stops_job_and_preserves_partial_output (test_server_results.ServerResultsTest.test_running_cancel_stops_job_and_preserves_partial_output) ... ok
+test_scheduler_fifo_capacity_and_result_ownership (test_server_results.ServerResultsTest.test_scheduler_fifo_capacity_and_result_ownership) ... ok
+test_scheduler_k1_runs_three_sleep3_jobs_serially (test_server_results.ServerResultsTest.test_scheduler_k1_runs_three_sleep3_jobs_serially) ... ok
+test_sigkill_worker_requeues_job_for_replacement (test_server_results.ServerResultsTest.test_sigkill_worker_requeues_job_for_replacement) ... ok
+test_silent_connection_does_not_block_clients (test_server_results.ServerResultsTest.test_silent_connection_does_not_block_clients) ... ok
+test_status_and_fetch_reject_bad_request_arity (test_server_results.ServerResultsTest.test_status_and_fetch_reject_bad_request_arity) ... ok
+test_status_and_fetch_reject_unsafe_or_oversized_ids (test_server_results.ServerResultsTest.test_status_and_fetch_reject_unsafe_or_oversized_ids) ... ok
+test_team_twelve_override_matches_unknown_id_spec_example (test_server_results.ServerResultsTest.test_team_twelve_override_matches_unknown_id_spec_example) ... ok
+test_timeout_handles_closed_and_continuously_filled_output_pipes (test_server_results.ServerResultsTest.test_timeout_handles_closed_and_continuously_filled_output_pipes) ... ok
+test_timeout_kills_sleep100_group_after_two_seconds (test_server_results.ServerResultsTest.test_timeout_kills_sleep100_group_after_two_seconds) ... ok
+test_two_workers_share_jobs (test_server_results.ServerResultsTest.test_two_workers_share_jobs) ... ok
+test_unknown_id_cli_output_matches_spec (test_server_results.ServerResultsTest.test_unknown_id_cli_output_matches_spec) ... ok
+test_worker_error_requeues_without_a_sixth_state (test_server_results.ServerResultsTest.test_worker_error_requeues_without_a_sixth_state) ... ok
+test_worker_limit_and_non_repeating_ids_on_slot_reuse (test_server_results.ServerResultsTest.test_worker_limit_and_non_repeating_ids_on_slot_reuse) ... ok
+test_worker_loss_requeues_oldest_job_before_newer_submissions (test_server_results.ServerResultsTest.test_worker_loss_requeues_oldest_job_before_newer_submissions) ... ok
+
+----------------------------------------------------------------------
+Ran 36 tests in 40.078s
+
+OK
+M1 acceptance: eight sleep-2 submits returned in 0.011s; RUNNING visible
+M3 acceptance: K=2 two sleep-3 jobs finished in 3.056s; max sleepers=2
+M2 acceptance: K=1 three sleep-3 jobs finished in 9.110s; max sleepers=1
 M4 acceptance: sleep-100 timeout classified KILLED TIMEOUT in 2.045s; no children
-Passed queued/running cancellation, repeat-cancel replies, partial/empty output, closed output pipes and continuous-output timeout tests.
+
+Exit: 0
+
+MILESTONE 5: graceful shutdown and final concurrency audit
+Files: src/server.c, src/worker.c, src/jobs.c, src/jobs.h, src/scheduler.c,
+       tests/test_jobs.c, tests/test_client.py, tests/test_server_results.py,
+       src/bulk.md, PHASE6_VALIDATION.txt
+
+Added acknowledgment-before-dispatch admission and locked snapshots for I/O.
+The public job-table API documents its caller-locking requirement.
+Server shutdown closes the listener and accepted sockets, waits for detached
+connection cleanup, and frees the scheduler/job table. Worker shutdown kills
+running groups, reaps children, serializes best-effort SIGNAL 9 results and exits.
+
+The initial sanitized C test hit the sandbox's LeakSanitizer/ptrace restriction;
+the same executable passed outside the sandbox with leak detection enabled.
+Integration sanitizer runs also ran outside the sandbox with leak detection on.
+
+$ python3 -B -m unittest discover -s tests -v
+test_bad_fetch_headers_and_truncated_bodies_are_protocol_errors (test_client.ClientTest.test_bad_fetch_headers_and_truncated_bodies_are_protocol_errors) ... ok
+test_cannot_connect_uses_exact_message_and_code_three (test_client.ClientTest.test_cannot_connect_uses_exact_message_and_code_three) ... ok
+test_code_three_is_not_a_server_reply (test_client.ClientTest.test_code_three_is_not_a_server_reply) ... ok
+test_fetch_binary_empty_and_maximum_output (test_client.ClientTest.test_fetch_binary_empty_and_maximum_output) ... ok
+test_fetch_reply_routing_and_spec_codes (test_client.ClientTest.test_fetch_reply_routing_and_spec_codes) ... ok
+test_ordinary_reply_codes_one_and_two_use_stdout (test_client.ClientTest.test_ordinary_reply_codes_one_and_two_use_stdout) ... ok
+test_submit_and_status_use_line_replies (test_client.ClientTest.test_submit_and_status_use_line_replies) ... ok
+test_usage_and_command_errors_are_code_four_before_connecting (test_client.ClientTest.test_usage_and_command_errors_are_code_four_before_connecting) ... ok
+test_cancel_validates_unknown_and_malformed_ids (test_server_results.ServerResultsTest.test_cancel_validates_unknown_and_malformed_ids) ... ok
+test_command_limit_validation_and_table_growth (test_server_results.ServerResultsTest.test_command_limit_validation_and_table_growth) ... ok
+test_disconnects_during_header_or_body_requeue (test_server_results.ServerResultsTest.test_disconnects_during_header_or_body_requeue) ... ok
+test_eight_clients_reply_promptly_and_running_status_is_visible (test_server_results.ServerResultsTest.test_eight_clients_reply_promptly_and_running_status_is_visible) ... ok
+test_k2_worker_runs_two_sleep3_jobs_in_parallel (test_server_results.ServerResultsTest.test_k2_worker_runs_two_sleep3_jobs_in_parallel) ... ok
+test_malformed_results_disconnect_and_requeue_without_reading_body (test_server_results.ServerResultsTest.test_malformed_results_disconnect_and_requeue_without_reading_body) ... ok
+test_missing_or_truncated_output_returns_error_before_header (test_server_results.ServerResultsTest.test_missing_or_truncated_output_returns_error_before_header) ... ok
+test_no_worker_stays_queued_and_server_accepts_again (test_server_results.ServerResultsTest.test_no_worker_stays_queued_and_server_accepts_again) ... ok
+test_output_write_failure_never_marks_finished (test_server_results.ServerResultsTest.test_output_write_failure_never_marks_finished) ... ok
+test_parallel_binary_results_and_no_inherited_pipe_delays (test_server_results.ServerResultsTest.test_parallel_binary_results_and_no_inherited_pipe_delays) ... ok
+test_parallel_short_jobs_keep_stable_records_and_binary_frames (test_server_results.ServerResultsTest.test_parallel_short_jobs_keep_stable_records_and_binary_frames) ... ok
+test_queued_status_fetch_unknown_ids_and_cancellation (test_server_results.ServerResultsTest.test_queued_status_fetch_unknown_ids_and_cancellation) ... ok
+test_real_client_and_worker_workflow (test_server_results.ServerResultsTest.test_real_client_and_worker_workflow) ... ok
+test_result_kinds_binary_output_and_worker_reuse (test_server_results.ServerResultsTest.test_result_kinds_binary_output_and_worker_reuse) ... ok
+test_running_cancel_stops_job_and_preserves_partial_output (test_server_results.ServerResultsTest.test_running_cancel_stops_job_and_preserves_partial_output) ... ok
+test_scheduler_fifo_capacity_and_result_ownership (test_server_results.ServerResultsTest.test_scheduler_fifo_capacity_and_result_ownership) ... ok
+test_scheduler_k1_runs_three_sleep3_jobs_serially (test_server_results.ServerResultsTest.test_scheduler_k1_runs_three_sleep3_jobs_serially) ... ok
+test_server_sigterm_unblocks_partial_frames_and_restarts_same_port (test_server_results.ServerResultsTest.test_server_sigterm_unblocks_partial_frames_and_restarts_same_port) ... ok
+test_sigkill_worker_requeues_job_for_replacement (test_server_results.ServerResultsTest.test_sigkill_worker_requeues_job_for_replacement) ... ok
+test_silent_connection_does_not_block_clients (test_server_results.ServerResultsTest.test_silent_connection_does_not_block_clients) ... ok
+test_status_and_fetch_reject_bad_request_arity (test_server_results.ServerResultsTest.test_status_and_fetch_reject_bad_request_arity) ... ok
+test_status_and_fetch_reject_unsafe_or_oversized_ids (test_server_results.ServerResultsTest.test_status_and_fetch_reject_unsafe_or_oversized_ids) ... ok
+test_team_twelve_override_matches_unknown_id_spec_example (test_server_results.ServerResultsTest.test_team_twelve_override_matches_unknown_id_spec_example) ... ok
+test_timeout_handles_closed_and_continuously_filled_output_pipes (test_server_results.ServerResultsTest.test_timeout_handles_closed_and_continuously_filled_output_pipes) ... ok
+test_timeout_kills_sleep100_group_after_two_seconds (test_server_results.ServerResultsTest.test_timeout_kills_sleep100_group_after_two_seconds) ... ok
+test_two_workers_share_jobs (test_server_results.ServerResultsTest.test_two_workers_share_jobs) ... ok
+test_unknown_id_cli_output_matches_spec (test_server_results.ServerResultsTest.test_unknown_id_cli_output_matches_spec) ... ok
+test_worker_error_requeues_without_a_sixth_state (test_server_results.ServerResultsTest.test_worker_error_requeues_without_a_sixth_state) ... ok
+test_worker_limit_and_non_repeating_ids_on_slot_reuse (test_server_results.ServerResultsTest.test_worker_limit_and_non_repeating_ids_on_slot_reuse) ... ok
+test_worker_loss_requeues_oldest_job_before_newer_submissions (test_server_results.ServerResultsTest.test_worker_loss_requeues_oldest_job_before_newer_submissions) ... ok
+test_worker_sigterm_interrupts_partial_run_header (test_server_results.ServerResultsTest.test_worker_sigterm_interrupts_partial_run_header) ... ok
+test_worker_sigterm_reaps_jobs_and_reports_signal9_within_two_seconds (test_server_results.ServerResultsTest.test_worker_sigterm_reaps_jobs_and_reports_signal9_within_two_seconds) ... ok
+
+----------------------------------------------------------------------
+Ran 40 tests in 41.336s
+
+OK
+M1 acceptance: eight sleep-2 submits returned in 0.012s; RUNNING visible
+M3 acceptance: K=2 two sleep-3 jobs finished in 3.098s; max sleepers=2
+M2 acceptance: K=1 three sleep-3 jobs finished in 9.102s; max sleepers=1
+M5 acceptance: server SIGTERM exited in 0.001s; same port restarted immediately
+M4 acceptance: sleep-100 timeout classified KILLED TIMEOUT in 2.032s; no children
+M5 acceptance: worker SIGTERM exited in 0.003s; all job children reaped
+
+Exit: 0
+
+$ make -B all test_job test_jobs CFLAGS='-Wall -Wextra -Werror' && ./test_jobs && cc -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-omit-frame-pointer -g -no-pie -Isrc tests/test_jobs.c src/jobs.c src/scheduler.c -o /tmp/phase6-test-jobs-sanitized && /tmp/phase6-test-jobs-sanitized
+cc  -Wall -Wextra -Werror -pthread src/server.c \
+	src/scheduler.c \
+	src/jobs.c \
+	src/net_utils.c   -o server
+cc  -Wall -Wextra -Werror -pthread src/worker.c src/runner.c src/net_utils.c   -o worker
+cc  -Wall -Wextra -Werror -pthread src/client.c src/net_utils.c   -o client
+cc  -Wall -Wextra -Werror -pthread src/test_job.c src/runner.c   -o test_job
+cc  -Wall -Wextra -Werror -pthread -Isrc tests/test_jobs.c \
+	src/jobs.c \
+	src/scheduler.c   -o test_jobs
+T5-1 QUEUED
+T5-1 RUNNING
+T5-1 DONE 7
+T5-2 KILLED TIMEOUT
+T5-3 KILLED SIGNAL 9
+T5-4 CANCELLED
+STATE T5-3 KILLED SIGNAL 9 -1 0 1797596630 1797596630 1797596630
+jobs and scheduler tests passed
+==2==LeakSanitizer has encountered a fatal error.
+==2==HINT: For debugging, try setting environment variable LSAN_OPTIONS=verbosity=1:log_threads=1
+==2==HINT: LeakSanitizer does not work under ptrace (strace, gdb, etc)
+
+Exit: 1
+
+$ JOB_RUNNER_TEST_CFLAGS='-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -no-pie' ASAN_OPTIONS='detect_leaks=1:halt_on_error=1' UBSAN_OPTIONS='halt_on_error=1:print_stacktrace=1' python3 -B -m unittest discover -s tests -v
+test_bad_fetch_headers_and_truncated_bodies_are_protocol_errors (test_client.ClientTest.test_bad_fetch_headers_and_truncated_bodies_are_protocol_errors) ... ok
+test_cannot_connect_uses_exact_message_and_code_three (test_client.ClientTest.test_cannot_connect_uses_exact_message_and_code_three) ... ok
+test_code_three_is_not_a_server_reply (test_client.ClientTest.test_code_three_is_not_a_server_reply) ... ok
+test_fetch_binary_empty_and_maximum_output (test_client.ClientTest.test_fetch_binary_empty_and_maximum_output) ... ok
+test_fetch_reply_routing_and_spec_codes (test_client.ClientTest.test_fetch_reply_routing_and_spec_codes) ... ok
+test_ordinary_reply_codes_one_and_two_use_stdout (test_client.ClientTest.test_ordinary_reply_codes_one_and_two_use_stdout) ... ok
+test_submit_and_status_use_line_replies (test_client.ClientTest.test_submit_and_status_use_line_replies) ... ok
+test_usage_and_command_errors_are_code_four_before_connecting (test_client.ClientTest.test_usage_and_command_errors_are_code_four_before_connecting) ... ok
+test_cancel_validates_unknown_and_malformed_ids (test_server_results.ServerResultsTest.test_cancel_validates_unknown_and_malformed_ids) ... ok
+test_command_limit_validation_and_table_growth (test_server_results.ServerResultsTest.test_command_limit_validation_and_table_growth) ... ok
+test_disconnects_during_header_or_body_requeue (test_server_results.ServerResultsTest.test_disconnects_during_header_or_body_requeue) ... ok
+test_eight_clients_reply_promptly_and_running_status_is_visible (test_server_results.ServerResultsTest.test_eight_clients_reply_promptly_and_running_status_is_visible) ... ok
+test_k2_worker_runs_two_sleep3_jobs_in_parallel (test_server_results.ServerResultsTest.test_k2_worker_runs_two_sleep3_jobs_in_parallel) ... ok
+test_malformed_results_disconnect_and_requeue_without_reading_body (test_server_results.ServerResultsTest.test_malformed_results_disconnect_and_requeue_without_reading_body) ... ok
+test_missing_or_truncated_output_returns_error_before_header (test_server_results.ServerResultsTest.test_missing_or_truncated_output_returns_error_before_header) ... ok
+test_no_worker_stays_queued_and_server_accepts_again (test_server_results.ServerResultsTest.test_no_worker_stays_queued_and_server_accepts_again) ... ok
+test_output_write_failure_never_marks_finished (test_server_results.ServerResultsTest.test_output_write_failure_never_marks_finished) ... ok
+test_parallel_binary_results_and_no_inherited_pipe_delays (test_server_results.ServerResultsTest.test_parallel_binary_results_and_no_inherited_pipe_delays) ... ok
+test_parallel_short_jobs_keep_stable_records_and_binary_frames (test_server_results.ServerResultsTest.test_parallel_short_jobs_keep_stable_records_and_binary_frames) ... ok
+test_queued_status_fetch_unknown_ids_and_cancellation (test_server_results.ServerResultsTest.test_queued_status_fetch_unknown_ids_and_cancellation) ... ok
+test_real_client_and_worker_workflow (test_server_results.ServerResultsTest.test_real_client_and_worker_workflow) ... ok
+test_result_kinds_binary_output_and_worker_reuse (test_server_results.ServerResultsTest.test_result_kinds_binary_output_and_worker_reuse) ... ok
+test_running_cancel_stops_job_and_preserves_partial_output (test_server_results.ServerResultsTest.test_running_cancel_stops_job_and_preserves_partial_output) ... ok
+test_scheduler_fifo_capacity_and_result_ownership (test_server_results.ServerResultsTest.test_scheduler_fifo_capacity_and_result_ownership) ... ok
+test_scheduler_k1_runs_three_sleep3_jobs_serially (test_server_results.ServerResultsTest.test_scheduler_k1_runs_three_sleep3_jobs_serially) ... ok
+test_server_sigterm_unblocks_partial_frames_and_restarts_same_port (test_server_results.ServerResultsTest.test_server_sigterm_unblocks_partial_frames_and_restarts_same_port) ... ok
+test_sigkill_worker_requeues_job_for_replacement (test_server_results.ServerResultsTest.test_sigkill_worker_requeues_job_for_replacement) ... ok
+test_silent_connection_does_not_block_clients (test_server_results.ServerResultsTest.test_silent_connection_does_not_block_clients) ... ok
+test_status_and_fetch_reject_bad_request_arity (test_server_results.ServerResultsTest.test_status_and_fetch_reject_bad_request_arity) ... ok
+test_status_and_fetch_reject_unsafe_or_oversized_ids (test_server_results.ServerResultsTest.test_status_and_fetch_reject_unsafe_or_oversized_ids) ... ok
+test_team_twelve_override_matches_unknown_id_spec_example (test_server_results.ServerResultsTest.test_team_twelve_override_matches_unknown_id_spec_example) ... ok
+test_timeout_handles_closed_and_continuously_filled_output_pipes (test_server_results.ServerResultsTest.test_timeout_handles_closed_and_continuously_filled_output_pipes) ... ok
+test_timeout_kills_sleep100_group_after_two_seconds (test_server_results.ServerResultsTest.test_timeout_kills_sleep100_group_after_two_seconds) ... ok
+test_two_workers_share_jobs (test_server_results.ServerResultsTest.test_two_workers_share_jobs) ... ok
+test_unknown_id_cli_output_matches_spec (test_server_results.ServerResultsTest.test_unknown_id_cli_output_matches_spec) ... ok
+test_worker_error_requeues_without_a_sixth_state (test_server_results.ServerResultsTest.test_worker_error_requeues_without_a_sixth_state) ... ok
+test_worker_limit_and_non_repeating_ids_on_slot_reuse (test_server_results.ServerResultsTest.test_worker_limit_and_non_repeating_ids_on_slot_reuse) ... ok
+test_worker_loss_requeues_oldest_job_before_newer_submissions (test_server_results.ServerResultsTest.test_worker_loss_requeues_oldest_job_before_newer_submissions) ... ok
+test_worker_sigterm_interrupts_partial_run_header (test_server_results.ServerResultsTest.test_worker_sigterm_interrupts_partial_run_header) ... ok
+test_worker_sigterm_reaps_jobs_and_reports_signal9_within_two_seconds (test_server_results.ServerResultsTest.test_worker_sigterm_reaps_jobs_and_reports_signal9_within_two_seconds) ... ok
+
+----------------------------------------------------------------------
+Ran 40 tests in 42.862s
+
+OK
+M1 acceptance: eight sleep-2 submits returned in 0.024s; RUNNING visible
+M3 acceptance: K=2 two sleep-3 jobs finished in 3.059s; max sleepers=2
+M2 acceptance: K=1 three sleep-3 jobs finished in 9.133s; max sleepers=1
+M5 acceptance: server SIGTERM exited in 0.016s; same port restarted immediately
+M4 acceptance: sleep-100 timeout classified KILLED TIMEOUT in 2.056s; no children
+M5 acceptance: worker SIGTERM exited in 0.007s; all job children reaped
+
+Exit: 0
+
+$ /tmp/phase6-test-jobs-sanitized (outside sandbox; initial sandbox run hit LeakSanitizer/ptrace restriction)
+T5-1 QUEUED
+T5-1 RUNNING
+T5-1 DONE 7
+T5-2 KILLED TIMEOUT
+T5-3 KILLED SIGNAL 9
+T5-4 CANCELLED
+STATE T5-3 KILLED SIGNAL 9 -1 0 1797596671 1797596671 1797596671
+jobs and scheduler tests passed
+
+Exit: 0
+
+$ make all test_jobs CFLAGS='-Wall -Wextra -Werror' && ./test_jobs
+cc  -Wall -Wextra -Werror -pthread src/server.c \
+	src/scheduler.c \
+	src/jobs.c \
+	src/net_utils.c   -o server
+cc  -Wall -Wextra -Werror -pthread -Isrc tests/test_jobs.c \
+	src/jobs.c \
+	src/scheduler.c   -o test_jobs
+T5-1 QUEUED
+T5-1 RUNNING
+T5-1 DONE 7
+T5-2 KILLED TIMEOUT
+T5-3 KILLED SIGNAL 9
+T5-4 CANCELLED
+STATE T5-3 KILLED SIGNAL 9 -1 0 1797596819 1797596819 1797596819
+jobs and scheduler tests passed
+
+Exit: 0
+
+$ JOB_RUNNER_TEST_CFLAGS='-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -no-pie' ASAN_OPTIONS='detect_leaks=1:halt_on_error=1' UBSAN_OPTIONS='halt_on_error=1:print_stacktrace=1' python3 -B -m unittest discover -s tests -v
+test_bad_fetch_headers_and_truncated_bodies_are_protocol_errors (test_client.ClientTest.test_bad_fetch_headers_and_truncated_bodies_are_protocol_errors) ... ok
+test_cannot_connect_uses_exact_message_and_code_three (test_client.ClientTest.test_cannot_connect_uses_exact_message_and_code_three) ... ok
+test_code_three_is_not_a_server_reply (test_client.ClientTest.test_code_three_is_not_a_server_reply) ... ok
+test_fetch_binary_empty_and_maximum_output (test_client.ClientTest.test_fetch_binary_empty_and_maximum_output) ... ok
+test_fetch_reply_routing_and_spec_codes (test_client.ClientTest.test_fetch_reply_routing_and_spec_codes) ... ok
+test_ordinary_reply_codes_one_and_two_use_stdout (test_client.ClientTest.test_ordinary_reply_codes_one_and_two_use_stdout) ... ok
+test_submit_and_status_use_line_replies (test_client.ClientTest.test_submit_and_status_use_line_replies) ... ok
+test_usage_and_command_errors_are_code_four_before_connecting (test_client.ClientTest.test_usage_and_command_errors_are_code_four_before_connecting) ... ok
+test_cancel_validates_unknown_and_malformed_ids (test_server_results.ServerResultsTest.test_cancel_validates_unknown_and_malformed_ids) ... ok
+test_command_limit_validation_and_table_growth (test_server_results.ServerResultsTest.test_command_limit_validation_and_table_growth) ... ok
+test_disconnects_during_header_or_body_requeue (test_server_results.ServerResultsTest.test_disconnects_during_header_or_body_requeue) ... ok
+test_eight_clients_reply_promptly_and_running_status_is_visible (test_server_results.ServerResultsTest.test_eight_clients_reply_promptly_and_running_status_is_visible) ... ok
+test_k2_worker_runs_two_sleep3_jobs_in_parallel (test_server_results.ServerResultsTest.test_k2_worker_runs_two_sleep3_jobs_in_parallel) ... ok
+test_malformed_results_disconnect_and_requeue_without_reading_body (test_server_results.ServerResultsTest.test_malformed_results_disconnect_and_requeue_without_reading_body) ... ok
+test_missing_or_truncated_output_returns_error_before_header (test_server_results.ServerResultsTest.test_missing_or_truncated_output_returns_error_before_header) ... ok
+test_no_worker_stays_queued_and_server_accepts_again (test_server_results.ServerResultsTest.test_no_worker_stays_queued_and_server_accepts_again) ... ok
+test_output_write_failure_never_marks_finished (test_server_results.ServerResultsTest.test_output_write_failure_never_marks_finished) ... ok
+test_parallel_binary_results_and_no_inherited_pipe_delays (test_server_results.ServerResultsTest.test_parallel_binary_results_and_no_inherited_pipe_delays) ... ok
+test_parallel_short_jobs_keep_stable_records_and_binary_frames (test_server_results.ServerResultsTest.test_parallel_short_jobs_keep_stable_records_and_binary_frames) ... ok
+test_queued_status_fetch_unknown_ids_and_cancellation (test_server_results.ServerResultsTest.test_queued_status_fetch_unknown_ids_and_cancellation) ... ok
+test_real_client_and_worker_workflow (test_server_results.ServerResultsTest.test_real_client_and_worker_workflow) ... ok
+test_result_kinds_binary_output_and_worker_reuse (test_server_results.ServerResultsTest.test_result_kinds_binary_output_and_worker_reuse) ... ok
+test_running_cancel_stops_job_and_preserves_partial_output (test_server_results.ServerResultsTest.test_running_cancel_stops_job_and_preserves_partial_output) ... ok
+test_scheduler_fifo_capacity_and_result_ownership (test_server_results.ServerResultsTest.test_scheduler_fifo_capacity_and_result_ownership) ... ok
+test_scheduler_k1_runs_three_sleep3_jobs_serially (test_server_results.ServerResultsTest.test_scheduler_k1_runs_three_sleep3_jobs_serially) ... ok
+test_server_sigterm_unblocks_partial_frames_and_restarts_same_port (test_server_results.ServerResultsTest.test_server_sigterm_unblocks_partial_frames_and_restarts_same_port) ... ok
+test_sigkill_worker_requeues_job_for_replacement (test_server_results.ServerResultsTest.test_sigkill_worker_requeues_job_for_replacement) ... ok
+test_silent_connection_does_not_block_clients (test_server_results.ServerResultsTest.test_silent_connection_does_not_block_clients) ... ok
+test_status_and_fetch_reject_bad_request_arity (test_server_results.ServerResultsTest.test_status_and_fetch_reject_bad_request_arity) ... ok
+test_status_and_fetch_reject_unsafe_or_oversized_ids (test_server_results.ServerResultsTest.test_status_and_fetch_reject_unsafe_or_oversized_ids) ... ok
+test_team_twelve_override_matches_unknown_id_spec_example (test_server_results.ServerResultsTest.test_team_twelve_override_matches_unknown_id_spec_example) ... ok
+test_timeout_handles_closed_and_continuously_filled_output_pipes (test_server_results.ServerResultsTest.test_timeout_handles_closed_and_continuously_filled_output_pipes) ... ok
+test_timeout_kills_sleep100_group_after_two_seconds (test_server_results.ServerResultsTest.test_timeout_kills_sleep100_group_after_two_seconds) ... ok
+test_two_workers_share_jobs (test_server_results.ServerResultsTest.test_two_workers_share_jobs) ... ok
+test_unknown_id_cli_output_matches_spec (test_server_results.ServerResultsTest.test_unknown_id_cli_output_matches_spec) ... ok
+test_worker_error_requeues_without_a_sixth_state (test_server_results.ServerResultsTest.test_worker_error_requeues_without_a_sixth_state) ... ok
+test_worker_limit_and_non_repeating_ids_on_slot_reuse (test_server_results.ServerResultsTest.test_worker_limit_and_non_repeating_ids_on_slot_reuse) ... ok
+test_worker_loss_requeues_oldest_job_before_newer_submissions (test_server_results.ServerResultsTest.test_worker_loss_requeues_oldest_job_before_newer_submissions) ... ok
+test_worker_sigterm_interrupts_partial_run_header (test_server_results.ServerResultsTest.test_worker_sigterm_interrupts_partial_run_header) ... ok
+test_worker_sigterm_reaps_jobs_and_reports_signal9_within_two_seconds (test_server_results.ServerResultsTest.test_worker_sigterm_reaps_jobs_and_reports_signal9_within_two_seconds) ... ok
+
+----------------------------------------------------------------------
+Ran 40 tests in 42.911s
+
+OK
+M1 acceptance: eight sleep-2 submits returned in 0.026s; RUNNING visible
+M3 acceptance: K=2 two sleep-3 jobs finished in 3.087s; max sleepers=2
+M2 acceptance: K=1 three sleep-3 jobs finished in 9.107s; max sleepers=1
+M5 acceptance: server SIGTERM exited in 0.016s; same port restarted immediately
+M4 acceptance: sleep-100 timeout classified KILLED TIMEOUT in 2.053s; no children
+M5 acceptance: worker SIGTERM exited in 0.008s; all job children reaped
+
+Exit: 0
+
+FINAL ACCEPTANCE SUMMARY
+All five requested milestones implemented, one commit each on mrizo.
+Passed: silent connection isolation; eight prompt submit replies and RUNNING status;
+FIFO including requeues; least-loaded workers; K limits; worker-table overflow;
+stable IDs across FD reuse; wrong/duplicate-result protection; worker loss/recovery;
+real K=1/K=2 timing; two-worker distribution; timeout and queued/running cancellation;
+zero/binary/64-KiB output and concurrent framing; descriptor baseline and child reaping;
+server/worker SIGTERM within two seconds; immediate same-port restart;
+strict warning-free builds and standalone C tests; all 40 integration tests under
+AddressSanitizer and UndefinedBehaviorSanitizer with leak detection enabled.
+
+Process counts and absence were checked per worker through /proc rather than
+running system-wide pgrep commands. No claim is made that literal pgrep commands
+were run. Journal writing/replay/restart-recovery tests were not run: journal
+implementation remains outside this scheduler task. README.md and src/protocol.md
+were kept unchanged as requested; their old implementation prose is historical.
+All 14 current src text files are copied verbatim into src/bulk.md.

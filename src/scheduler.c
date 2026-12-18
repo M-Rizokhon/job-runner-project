@@ -93,7 +93,7 @@ int scheduler_reserve(Scheduler *scheduler, Jobs *jobs, Job **job, Worker **work
 {
     *job = scheduler_next_job(jobs);
     *worker = scheduler_next_worker(scheduler);
-    if (*job == NULL || *worker == NULL) return 0;
+    if (*job == NULL || *worker == NULL || !(*job)->ready_to_run) return 0;
     (*worker)->running_jobs++;
     JobStateData assignment = { .worker_id = (*worker)->id };
     if (set_state(*job, JOB_STATE_RUNNING, &assignment) == -1) {

@@ -156,6 +156,7 @@ Job *create_job(Jobs *jobs, const char *command, long timeout, int priority)
     memcpy(job->command, command, length + 1);
     job->timeout = timeout;
     job->priority = priority;
+    job->ready_to_run = 1;
     if (set_state(job, JOB_STATE_QUEUED, NULL) == -1) {
         free(job);
         return NULL;

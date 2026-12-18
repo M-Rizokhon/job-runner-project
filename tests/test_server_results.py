@@ -1,6 +1,7 @@
 """Run with: python3 -B -m unittest discover -s tests -v."""
 
 import os
+import shlex
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import socket
@@ -11,6 +12,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+EXTRA_CFLAGS = shlex.split(os.environ.get("JOB_RUNNER_TEST_CFLAGS", ""))
 
 
 class ServerResultsTest(unittest.TestCase):
@@ -21,6 +23,7 @@ class ServerResultsTest(unittest.TestCase):
         cls.server = str(Path(cls.build.name) / "server")
         subprocess.run(
             ["cc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-pthread",
+             *EXTRA_CFLAGS,
              str(ROOT / "src/server.c"), str(ROOT / "src/scheduler.c"), str(ROOT / "src/jobs.c"),
              str(ROOT / "src/net_utils.c"),
              "-o", cls.server],
@@ -31,6 +34,7 @@ class ServerResultsTest(unittest.TestCase):
             executable = str(Path(cls.build.name) / name)
             subprocess.run(
                 ["cc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-pthread",
+                 *EXTRA_CFLAGS,
                  *(str(ROOT / "src" / source) for source in sources), "-o", executable],
                 check=True,
             )
@@ -57,6 +61,13 @@ class ServerResultsTest(unittest.TestCase):
         if self.process.poll() is None:
             self.process.terminate()
         self.process.wait(timeout=3)
+        self.assertEqual(self.process.returncode, 0, self.contents(self.stderr))
+        self.assert_clean_runtime(self.stderr)
+
+    def assert_clean_runtime(self, log):
+        output = self.contents(log)
+        for error in (b"ERROR: AddressSanitizer", b"ERROR: LeakSanitizer", b"runtime error:"):
+            self.assertNotIn(error, output)
 
     @staticmethod
     def contents(stream):
@@ -134,6 +145,8 @@ class ServerResultsTest(unittest.TestCase):
             if process.poll() is None:
                 process.terminate()
             process.wait(timeout=3)
+            self.assertIn(process.returncode, (0, -9), self.contents(log))
+            self.assert_clean_runtime(log)
         self.addCleanup(stop)
         deadline = time.monotonic() + 3
         while self.contents(self.stdout).count(marker) <= before:
@@ -275,6 +288,90 @@ class ServerResultsTest(unittest.TestCase):
         header, body = self.request(b"FETCH " + ids[1])
         self.assertEqual(header, b"0 OUTPUT 65536\n")
         self.assertEqual(len(body), 65536)
+
+    def test_worker_sigterm_reaps_jobs_and_reports_signal9_within_two_seconds(self):
+        worker = self.start_real_worker(2)
+        ids = [self.submit_command("sleep 100", 120) for _ in range(2)]
+        deadline = time.monotonic() + 2
+        while True:
+            children = self.descendants(worker.pid)
+            if sum(command == [b"sleep", b"100"] for _, command in children) == 2:
+                break
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        started = time.monotonic()
+        worker.terminate()
+        worker.wait(timeout=2)
+        elapsed = time.monotonic() - started
+        self.assertEqual(worker.returncode, 0)
+        for job_id in ids:
+            self.assertEqual(self.wait_done(job_id), b"0 " + job_id + b" KILLED SIGNAL 9\n")
+        for pid, _ in children:
+            self.assertFalse(Path(f"/proc/{pid}").exists(), f"Unreaped job process {pid}")
+        print(f"M5 acceptance: worker SIGTERM exited in {elapsed:.3f}s; all job children reaped")
+
+    def test_server_sigterm_unblocks_partial_frames_and_restarts_same_port(self):
+        silent = self.connect()
+        worker = self.worker()
+        job_id = self.submit(worker)
+        worker.sendall(b"RESULT " + job_id + b" DONE 0 5\nab")
+        started = time.monotonic()
+        self.process.terminate()
+        self.process.wait(timeout=2)
+        elapsed = time.monotonic() - started
+        self.assertEqual(self.process.returncode, 0, self.contents(self.stderr))
+        self.assertIn(b"server: shutting down\n", self.contents(self.stdout))
+        self.assert_clean_runtime(self.stderr)
+        silent.close()
+        worker.close()
+        before = self.contents(self.stdout).count(b"server: listening on port")
+        self.process = subprocess.Popen([self.server, str(self.port)],
+                                       cwd=self.directory.name, stdout=self.stdout, stderr=self.stderr)
+        deadline = time.monotonic() + 2
+        while self.contents(self.stdout).count(b"server: listening on port") <= before:
+            self.assertIsNone(self.process.poll(), self.contents(self.stderr))
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        self.assertEqual(self.request(b"STATUS T5-999"), (b"2 T5-999 UNKNOWN\n", b""))
+        print(f"M5 acceptance: server SIGTERM exited in {elapsed:.3f}s; same port restarted immediately")
+
+    def test_worker_sigterm_interrupts_partial_run_header(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            listener.settimeout(3)
+            log = tempfile.TemporaryFile()
+            self.addCleanup(log.close)
+            worker = subprocess.Popen([self.worker_executable, "127.0.0.1",
+                                       str(listener.getsockname()[1])], stdout=log, stderr=log)
+            try:
+                with listener.accept()[0] as connection:
+                    self.assertEqual(self.read_line(connection), b"WORKER 1\n")
+                    connection.sendall(b"RUN T5-1 100 ")
+                    worker.terminate()
+                    worker.wait(timeout=2)
+                    self.assertEqual(worker.returncode, 0, self.contents(log))
+                    self.assert_clean_runtime(log)
+            finally:
+                if worker.poll() is None:
+                    worker.kill()
+                worker.wait(timeout=3)
+
+    def test_parallel_short_jobs_keep_stable_records_and_binary_frames(self):
+        worker = self.start_real_worker(4)
+        baseline = len(list(Path(f"/proc/{worker.pid}/fd").iterdir()))
+        def submit(number):
+            return number, self.submit_command(f"printf job-{number}")
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            records = list(pool.map(submit, range(64)))
+        self.assertEqual(len({job_id for _, job_id in records}), 64)
+        for number, job_id in records:
+            self.assertTrue(self.wait_done(job_id).endswith(b" DONE 0\n"))
+            output = f"job-{number}".encode()
+            self.assertEqual(self.request(b"FETCH " + job_id),
+                             (f"0 OUTPUT {len(output)}\n".encode(), output))
+        self.assertEqual(self.descendants(worker.pid), [])
+        self.assertEqual(len(list(Path(f"/proc/{worker.pid}/fd").iterdir())), baseline)
 
     @staticmethod
     def descendants(parent):
@@ -562,6 +659,7 @@ class ServerResultsTest(unittest.TestCase):
             executable = str(Path(directory) / "server")
             subprocess.run(
                 ["cc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-pthread",
+                 *EXTRA_CFLAGS,
                  "-DTEAM_NUMBER=12", str(ROOT / "src/server.c"),
                  str(ROOT / "src/jobs.c"), str(ROOT / "src/net_utils.c"),
                  str(ROOT / "src/scheduler.c"), "-o", executable], check=True,
@@ -682,6 +780,8 @@ class ServerResultsTest(unittest.TestCase):
             if process.poll() is None:
                 process.terminate()
             process.wait(timeout=3)
+            self.assertEqual(process.returncode, 0, self.contents(worker_log))
+            self.assert_clean_runtime(worker_log)
         self.addCleanup(stop_worker)
         self.wait_for(self.stdout, b"worker connected, K=1\n")
 

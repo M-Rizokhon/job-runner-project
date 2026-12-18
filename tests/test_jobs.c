@@ -153,6 +153,10 @@ int main(void)
     assert(one && two && one->id != two->id);
     Job *selected;
     Worker *assigned;
+    oldest->ready_to_run = 0;
+    assert(scheduler_reserve(&scheduler, &jobs, &selected, &assigned) == 0);
+    assert(one->running_jobs == 0 && two->running_jobs == 0);
+    oldest->ready_to_run = 1;
     assert(scheduler_reserve(&scheduler, &jobs, &selected, &assigned) == 1);
     assert(selected == oldest && assigned == one && oldest->worker_id == one->id);
     assert(scheduler_reserve(&scheduler, &jobs, &selected, &assigned) == 1);
