@@ -152,6 +152,16 @@ keeps reading RUN and CANCEL. The server's locks are always taken in this order:
 make test
 ```
 
+`tests/test_all.sh` runs the 13 official rows of the project handout on Linux, in
+about one minute. Give row numbers to run only some of them:
+
+```sh
+bash tests/test_all.sh
+bash tests/test_all.sh 5 7
+```
+
+Row 13 (crash recovery) fails until the journal is implemented.
+
 `test_jobs` tests the table without networking: pointer stability through growth,
 IDs/overflow, timestamps, state guards, status formatting, and serialization.
 Python integration tests use temporary working directories and local sockets.
