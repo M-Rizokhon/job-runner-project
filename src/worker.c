@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <string.h>
 #include "runner.h"
+#include "resources.h"
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -243,6 +244,7 @@ int main(int argc, char *argv[])
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
     int exit_code = EXIT_FAILURE, attributes_ready = 0;
+    if (resources_init_worker() == -1) { perror("worker: resources"); return EXIT_FAILURE; }
     if (pipe2(signal_pipe, O_CLOEXEC | O_NONBLOCK) == -1) return EXIT_FAILURE;
     struct sigaction action = { .sa_handler = termination_signal };
     sigemptyset(&action.sa_mask);

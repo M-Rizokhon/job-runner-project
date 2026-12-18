@@ -16,6 +16,8 @@
 #include "net_utils.h"
 #include "jobs.h"
 #include "scheduler.h"
+#include "persistence.h"
+#include "resources.h"
 #include <sys/time.h>
 #include <time.h>
 
@@ -613,6 +615,10 @@ int main(int argc, char *argv[])
         fprintf(stderr, "Usage: %s <port>\n", argv[0]);
         return EXIT_FAILURE;
     }
+    if (resources_init_server() == -1) {
+        perror("server: resources");
+        return EXIT_FAILURE;
+    }
     if (mkdir("out", 0777) == -1 && errno != EEXIST) {
         perror("server: creating out directory");
         return EXIT_FAILURE;
@@ -653,6 +659,7 @@ int main(int argc, char *argv[])
         listen(server_fd, SOMAXCONN) == -1) {
         perror("server: bind/listen"); goto cleanup;
     }
+    if (persistence_open(&jobs) == -1) { perror("server: jobs.log"); goto cleanup; }
     started = 1;
     printf("server: listening on port %ld\n", port);
     exit_code = EXIT_SUCCESS;
