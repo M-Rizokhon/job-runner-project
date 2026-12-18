@@ -92,14 +92,12 @@ void scheduler_remove_worker(Scheduler *scheduler, int id)
     worker->running_jobs = 0;
 }
 
-/* Phase 9: Priority Scheduling with Aging */
-
+/* Phase 9: Priority Scheduling with Aging.
+ * Only accumulated QUEUED time contributes to aging.
+ */
 static double effective_priority(const Job *job, time_t now)
 {
-    double waiting = difftime(now, job->submitted);
-
-    if (waiting < 0)
-        waiting = 0;
+    double waiting = job_waiting_seconds(job, now);
 
     long aging_bonus = (long)(waiting / AGING_INTERVAL);
 
@@ -108,21 +106,30 @@ static double effective_priority(const Job *job, time_t now)
 
 Job *scheduler_next_job(const Jobs *jobs)
 {
+    return scheduler_next_job_at(jobs, time(NULL));
+}
+
+/* Explicit timestamp enables tests without sleeping. */
+Job *scheduler_next_job_at(const Jobs *jobs, time_t now)
+{
     Job *next = NULL;
     double best_priority = 0;
-    time_t now = time(NULL);
+
+    if (now == (time_t)-1)
+        return NULL;
 
     for (size_t i = 0; i < jobs->count; i++) {
         Job *job = jobs->items[i];
 
-        /* Only consider queued jobs. */
-        if (job->state != JOB_STATE_QUEUED)
+        /* Ignore jobs that are not eligible for dispatch. */
+        if (job->state != JOB_STATE_QUEUED ||
+            !job->ready_to_run)
             continue;
 
         double priority = effective_priority(job, now);
 
         /* Higher effective priority wins.
-         * Equal priority: older submission wins.
+         * Equal effective priorities use FIFO.
          */
         if (next == NULL ||
             priority > best_priority ||
@@ -168,9 +175,7 @@ int scheduler_reserve(Scheduler *scheduler,
     *job = scheduler_next_job(jobs);
     *worker = scheduler_next_worker(scheduler);
 
-    if (*job == NULL ||
-        *worker == NULL ||
-        !(*job)->ready_to_run)
+    if (*job == NULL || *worker == NULL)
         return 0;
 
     (*worker)->running_jobs++;
