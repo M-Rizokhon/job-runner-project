@@ -12,17 +12,14 @@
 #include <pthread.h>
 #include "net_utils.h"
 #include "jobs.h"
-
-#define MAX_WORKERS 32
-
-typedef struct {
-    int id, socket_fd, capacity, running_jobs, connected;
-    pthread_mutex_t send_lock;
-} Worker;
+#include "scheduler.h"
+#include <sys/time.h>
 
 static Jobs jobs;
-static Worker workers[MAX_WORKERS];
-static int next_worker_id;
+static Scheduler scheduler;
+/* Serializes dispatch order without blocking other threads' table access. */
+static pthread_mutex_t dispatch_lock = PTHREAD_MUTEX_INITIALIZER;
+static void dispatch_pending(void);
 /* Protects jobs, all worker fields except send_lock, and dispatch reservations.
  * Never hold this mutex across recv/read_line/read_exact or a FETCH file read.
  * Job objects and immutable request fields remain alive until server shutdown.
@@ -34,23 +31,13 @@ static int reply(int fd, const char *text)
     return send_all(fd, text, strlen(text));
 }
 
-/* Caller holds table_lock. */
-static Worker *find_worker(int id)
-{
-    for (int i = 0; i < MAX_WORKERS; i++)
-        if (workers[i].connected && workers[i].id == id) return &workers[i];
-    return NULL;
-}
-
 /* Caller holds table_lock; the connection thread alone closes its original fd. */
 static void lose_worker(int id)
 {
-    Worker *worker = find_worker(id);
+    Worker *worker = scheduler_find_worker(&scheduler, id);
     if (worker == NULL) return;
     shutdown(worker->socket_fd, SHUT_RDWR);
-    worker->connected = 0;
-    worker->socket_fd = -1;
-    worker->running_jobs = 0;
+    scheduler_remove_worker(&scheduler, id);
     for (size_t i = 0; i < jobs.count; i++) {
         Job *job = jobs.items[i];
         if (job->state == JOB_STATE_RUNNING && job->worker_id == id) {
@@ -157,11 +144,13 @@ static int receive_result(int fd, int worker_id)
     Job *job = find_job(&jobs, fields[1]);
     int matches = job && job->state == JOB_STATE_RUNNING && job->worker_id == worker_id;
     pthread_mutex_unlock(&table_lock);
-    if (!matches) goto bad_result;
-
     unsigned char output[JOB_OUTPUT_MAX];
     if (body_length > 0 && read_exact(fd, output, (size_t)body_length) != body_length)
         return -1;
+    if (!matches) {
+        fprintf(stderr, "server: ignoring unassigned RESULT from worker %d\n", worker_id);
+        return 0; /* Body was consumed, preserving the next header boundary. */
+    }
     char temporary[128] = "";
     int saved_output = state != JOB_STATE_QUEUED &&
         prepare_output(job, output, (size_t)body_length, temporary) == 0;
@@ -169,7 +158,7 @@ static int receive_result(int fd, int worker_id)
 
     char status[128] = "";
     pthread_mutex_lock(&table_lock);
-    Worker *worker = find_worker(worker_id);
+    Worker *worker = scheduler_find_worker(&scheduler, worker_id);
     if (worker && job->state == JOB_STATE_RUNNING && job->worker_id == worker_id) {
         if (state == JOB_STATE_QUEUED || !saved_output || publish_output(job, temporary) == -1) {
             if (saved_output) perror("server: publishing output");
@@ -182,7 +171,7 @@ static int receive_result(int fd, int worker_id)
         } else if (status_text(job, status, sizeof status) == -1) {
             perror("server: formatting status");
         }
-        if (worker->running_jobs > 0) worker->running_jobs--;
+        scheduler_release(&scheduler, worker_id);
     }
     pthread_mutex_unlock(&table_lock);
     if (temporary[0]) unlink(temporary);
@@ -193,50 +182,57 @@ static int receive_result(int fd, int worker_id)
         fflush(stdout);
         funlockfile(stdout);
     }
+    dispatch_pending();
     return 0;
 bad_result:
     fprintf(stderr, "server: malformed RESULT from worker %d\n", worker_id);
     return -1;
 }
 
-/* Milestone 1: reserve one slot per worker; FIFO scheduling follows next. */
-static void dispatch_job(Job *job)
+/* Called without table_lock after submit, registration, result, and worker loss.
+ * Reservations happen before RUN can be received; socket sends never hold table_lock.
+ */
+static void dispatch_pending(void)
 {
-    pthread_mutex_lock(&table_lock);
-    Worker *worker = NULL;
-    for (int i = 0; i < MAX_WORKERS; i++)
-        if (workers[i].connected && workers[i].running_jobs == 0) {
-            worker = &workers[i];
+    pthread_mutex_lock(&dispatch_lock);
+    for (;;) {
+        pthread_mutex_lock(&table_lock);
+        Job *job;
+        Worker *worker;
+        int reserved = scheduler_reserve(&scheduler, &jobs, &job, &worker);
+        if (reserved <= 0) {
+            pthread_mutex_unlock(&table_lock);
+            if (reserved < 0) perror("server: reserving job");
             break;
         }
-    if (worker == NULL || job->state != JOB_STATE_QUEUED) {
+        int id = worker->id;
+        int fd = fcntl(worker->socket_fd, F_DUPFD_CLOEXEC, 0);
+        if (fd == -1) {
+            lose_worker(id);
+            pthread_mutex_unlock(&table_lock);
+            continue;
+        }
         pthread_mutex_unlock(&table_lock);
-        printf("server: job %s queued: no worker connected\n", job->id);
-        return;
-    }
-    int id = worker->id;
-    int fd = fcntl(worker->socket_fd, F_DUPFD_CLOEXEC, 0);
-    JobStateData assignment = { .worker_id = id };
-    if (fd == -1 || set_state(job, JOB_STATE_RUNNING, &assignment) == -1) {
-        if (fd != -1) close(fd);
-        pthread_mutex_unlock(&table_lock);
-        return;
-    }
-    worker->running_jobs++;
-    pthread_mutex_unlock(&table_lock);
-    char message[PROTOCOL_LINE_SIZE];
-    int length = snprintf(message, sizeof message, "RUN %s %ld %s\n",
-                          job->id, job->timeout, job->command);
-    pthread_mutex_lock(&worker->send_lock);
-    int sent = length > 0 && (size_t)length < sizeof message &&
-               send_all(fd, message, (size_t)length) == 0;
-    pthread_mutex_unlock(&worker->send_lock);
-    close(fd);
-    if (!sent) {
+
+        char message[PROTOCOL_LINE_SIZE];
+        int length = snprintf(message, sizeof message, "RUN %s %ld %s\n",
+                              job->id, job->timeout, job->command);
+        pthread_mutex_lock(&worker->send_lock);
         pthread_mutex_lock(&table_lock);
-        lose_worker(id);
+        int valid = scheduler_find_worker(&scheduler, id) != NULL &&
+                    job->state == JOB_STATE_RUNNING && job->worker_id == id;
         pthread_mutex_unlock(&table_lock);
-    } else printf("server: job %s dispatched, worker=%d\n", job->id, id);
+        int sent = valid && length > 0 && (size_t)length < sizeof message &&
+                   send_all(fd, message, (size_t)length) == 0;
+        pthread_mutex_unlock(&worker->send_lock);
+        close(fd);
+        if (!sent) {
+            pthread_mutex_lock(&table_lock);
+            lose_worker(id);
+            pthread_mutex_unlock(&table_lock);
+        } else printf("server: job %s dispatched, worker=%d\n", job->id, id);
+    }
+    pthread_mutex_unlock(&dispatch_lock);
 }
 
 static void handle_submit(int fd, char *rest)
@@ -279,7 +275,11 @@ static void handle_submit(int fd, char *rest)
     char response[80];
     snprintf(response, sizeof response, "0 %s\n", job->id);
     if (reply(fd, response) == -1) perror("server: replying to submitter");
-    dispatch_job(job);
+    pthread_mutex_lock(&table_lock);
+    int no_worker = scheduler_next_worker(&scheduler) == NULL;
+    pthread_mutex_unlock(&table_lock);
+    if (no_worker) printf("server: job %s queued: no worker connected\n", job->id);
+    dispatch_pending();
 }
 
 /* Check request arity and bound/sanitize IDs before lookup or echoing. */
@@ -424,27 +424,24 @@ static int handle_connection(int fd)
             reply(fd, "4 ERR bad K\n");
             return 0;
         }
+        struct timeval send_timeout = { .tv_sec = 1 };
+        if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof send_timeout) == -1)
+            return 0;
         pthread_mutex_lock(&table_lock);
-        Worker *worker = NULL;
-        for (int i = 0; i < MAX_WORKERS; i++)
-            if (!workers[i].connected) { worker = &workers[i]; break; }
-        if (worker == NULL || next_worker_id == INT_MAX) {
-            pthread_mutex_unlock(&table_lock);
+        Worker *worker = scheduler_add_worker(&scheduler, fd, (int)k);
+        int id = worker ? worker->id : -1;
+        pthread_mutex_unlock(&table_lock);
+        if (worker == NULL) {
             reply(fd, "4 ERR too many workers\n");
             return 0;
         }
-        int id = ++next_worker_id;
-        worker->id = id;
-        worker->socket_fd = fd;
-        worker->capacity = (int)k;
-        worker->running_jobs = 0;
-        worker->connected = 1;
-        pthread_mutex_unlock(&table_lock);
         printf("server: worker connected, K=%ld\n", k);
+        dispatch_pending();
         while (receive_result(fd, id) == 0) {}
         pthread_mutex_lock(&table_lock);
         lose_worker(id);
         pthread_mutex_unlock(&table_lock);
+        dispatch_pending();
         return 0;
     }
     if (strcmp(line, "SUBMIT") == 0) handle_submit(fd, rest);
@@ -482,8 +479,10 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
     jobs_init(&jobs);
-    for (int i = 0; i < MAX_WORKERS; i++)
-        if (pthread_mutex_init(&workers[i].send_lock, NULL) != 0) return EXIT_FAILURE;
+    if (scheduler_init(&scheduler) == -1) {
+        perror("server: scheduler_init");
+        return EXIT_FAILURE;
+    }
     int server_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (server_fd == -1) {
         perror("socket");

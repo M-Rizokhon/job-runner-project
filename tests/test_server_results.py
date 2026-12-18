@@ -21,7 +21,7 @@ class ServerResultsTest(unittest.TestCase):
         cls.server = str(Path(cls.build.name) / "server")
         subprocess.run(
             ["cc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-pthread",
-             str(ROOT / "src/server.c"), str(ROOT / "src/jobs.c"),
+             str(ROOT / "src/server.c"), str(ROOT / "src/scheduler.c"), str(ROOT / "src/jobs.c"),
              str(ROOT / "src/net_utils.c"),
              "-o", cls.server],
             check=True,
@@ -136,6 +136,121 @@ class ServerResultsTest(unittest.TestCase):
         self.wait_for(self.stdout, f"worker connected, K={capacity}\n".encode())
         return process
 
+    @staticmethod
+    def descendants(parent):
+        processes = {}
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+                command = (entry / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+                processes[int(entry.name)] = (int(fields[1]), command)
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                pass
+        found = []
+        pending = [parent]
+        while pending:
+            current = pending.pop()
+            for pid, (ppid, command) in processes.items():
+                if ppid == current:
+                    found.append((pid, command))
+                    pending.append(pid)
+        return found
+
+    def test_scheduler_fifo_capacity_and_result_ownership(self):
+        worker = self.connect()
+        worker.sendall(b"WORKER 2\n")
+        self.wait_for(self.stdout, b"worker connected, K=2\n")
+        ids = []
+        for priority in (9, 0, 0):
+            with self.connect() as client:
+                client.sendall(f"SUBMIT 5 {priority} true\n".encode())
+                ids.append(self.read_line(client).strip().split()[1])
+        first, second = self.read_line(worker), self.read_line(worker)
+        self.assertTrue(first.startswith(b"RUN " + ids[0] + b" "))
+        self.assertTrue(second.startswith(b"RUN " + ids[1] + b" "))
+        worker.settimeout(0.15)
+        with self.assertRaises(TimeoutError):
+            worker.recv(1)
+        worker.settimeout(3)
+        other = self.worker()
+        self.assertTrue(self.read_line(other).startswith(b"RUN " + ids[2] + b" "))
+        other.sendall(b"RESULT " + ids[0] + b" DONE 0 5\nspoof")
+        self.wait_for(self.stderr, b"ignoring unassigned RESULT")
+        self.assertEqual(self.request(b"STATUS " + ids[0]),
+                         (b"0 " + ids[0] + b" RUNNING\n", b""))
+        for connection, job_id in ((worker, ids[0]), (worker, ids[1]), (other, ids[2])):
+            connection.sendall(b"RESULT " + job_id + b" DONE 0 0\n")
+            self.wait_for(self.stdout, b"job " + job_id + b" finished: DONE 0")
+
+    def test_scheduler_k1_runs_three_sleep3_jobs_serially(self):
+        worker = self.start_real_worker()
+        started = time.monotonic()
+        ids = []
+        for _ in range(3):
+            with self.connect() as client:
+                client.sendall(b"SUBMIT 10 0 sleep 3\n")
+                ids.append(self.read_line(client).strip().split()[1])
+        self.assertLess(time.monotonic() - started, 2)
+        maximum = 0
+        while time.monotonic() - started < 13:
+            count = sum(command == [b"sleep", b"3"]
+                        for _, command in self.descendants(worker.pid))
+            maximum = max(maximum, count)
+            self.assertLessEqual(count, 1)
+            states = [self.request(b"STATUS " + job_id)[0] for job_id in ids]
+            if all(state.endswith(b" DONE 0\n") for state in states):
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("Three K=1 jobs did not finish within 13 seconds")
+        elapsed = time.monotonic() - started
+        self.assertEqual(maximum, 1)
+        self.assertGreaterEqual(elapsed, 9)
+        self.assertLess(elapsed, 12)
+        print(f"M2 acceptance: K=1 three sleep-3 jobs finished in {elapsed:.3f}s; max sleepers={maximum}")
+
+    def test_worker_loss_requeues_oldest_job_before_newer_submissions(self):
+        lost = self.worker()
+        first = self.submit(lost)
+        with self.connect() as client:
+            client.sendall(b"SUBMIT 5 0 printf newer\n")
+            second = self.read_line(client).strip().split()[1]
+        lost.close()
+        self.wait_for(self.stderr, b"job " + first + b" returned to QUEUED")
+        replacement = self.worker()
+        self.assertEqual(self.read_line(replacement), b"RUN " + first + b" 5 printf test\n")
+        replacement.sendall(b"RESULT " + first + b" DONE 0 0\n")
+        self.assertEqual(self.read_line(replacement), b"RUN " + second + b" 5 printf newer\n")
+        replacement.sendall(b"RESULT " + second + b" DONE 0 0\n")
+        self.wait_for(self.stdout, b"job " + second + b" finished: DONE 0")
+
+    def test_worker_limit_and_non_repeating_ids_on_slot_reuse(self):
+        workers = [self.worker() for _ in range(32)]
+        extra = self.connect()
+        extra.sendall(b"WORKER 1\n")
+        self.assertEqual(self.read_line(extra), b"4 ERR too many workers\n")
+        for worker in workers:
+            worker.close()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            candidate = self.connect()
+            candidate.sendall(b"WORKER 1\n")
+            try:
+                candidate.settimeout(0.05)
+                line = candidate.recv(1)
+            except TimeoutError:
+                break  # Registration succeeds without an acknowledgment.
+            candidate.close()
+            self.assertEqual(line, b"4")
+        else:
+            self.fail("Disconnected worker slot was not reusable")
+        candidate.settimeout(3)
+        job_id = self.submit(candidate)
+        self.wait_for(self.stdout, b"job " + job_id + b" dispatched, worker=33")
+        candidate.sendall(b"RESULT " + job_id + b" DONE 0 0\n")
+
     def test_silent_connection_does_not_block_clients(self):
         silent = self.connect()
         started = time.monotonic()
@@ -163,7 +278,8 @@ class ServerResultsTest(unittest.TestCase):
         running = [job_id for job_id in ids
                    if self.request(b"STATUS " + job_id)[0].endswith(b" RUNNING\n")]
         self.assertEqual(len(running), 1)
-        self.wait_for(self.stdout, b"job " + running[0] + b" finished: DONE 0")
+        for job_id in sorted(ids):
+            self.wait_for(self.stdout, b"job " + job_id + b" finished: DONE 0")
         print(f"M1 acceptance: eight sleep-2 submits returned in {elapsed:.3f}s; RUNNING visible")
 
     def test_result_kinds_binary_output_and_worker_reuse(self):
@@ -196,7 +312,6 @@ class ServerResultsTest(unittest.TestCase):
             b"RESULT {id} DONE 0 -1\n",
             b"RESULT {id} DONE 0 65537\n",
             b"RESULT {id} DONE 0 999999999999999999999999999\n",
-            b"RESULT wrong-id DONE 0 0\n",
             b"RESULT {id} UNKNOWN 0 0\n",
             b"RESULT {id} DONE nope 0\n",
             b"RESULT {id} DONE 256 0\n",
@@ -220,6 +335,11 @@ class ServerResultsTest(unittest.TestCase):
                 except ConnectionResetError:
                     pass
                 worker.close()
+                replacement = self.worker()
+                self.assertTrue(self.read_line(replacement).startswith(b"RUN " + job_id + b" "))
+                replacement.sendall(b"RESULT " + job_id + b" DONE 0 0\n")
+                self.wait_for(self.stdout, b"job " + job_id + b" finished: DONE 0")
+                replacement.close()
 
     def test_disconnects_during_header_or_body_requeue(self):
         for partial in (b"", b"RESULT {id}",
@@ -233,6 +353,11 @@ class ServerResultsTest(unittest.TestCase):
                 self.wait_for(self.stderr, b"job " + job_id + b" returned to QUEUED")
                 self.assertNotIn(b"job " + job_id + b" finished:",
                                  self.contents(self.stdout))
+                replacement = self.worker()
+                self.assertTrue(self.read_line(replacement).startswith(b"RUN " + job_id + b" "))
+                replacement.sendall(b"RESULT " + job_id + b" DONE 0 0\n")
+                self.wait_for(self.stdout, b"job " + job_id + b" finished: DONE 0")
+                replacement.close()
 
     def test_no_worker_stays_queued_and_server_accepts_again(self):
         with self.connect() as client:
@@ -241,6 +366,9 @@ class ServerResultsTest(unittest.TestCase):
         job_id = response.rstrip(b"\n").split(b" ")[1]
         self.wait_for(self.stdout, b"job " + job_id + b" queued: no worker connected")
         worker = self.worker()
+        self.assertEqual(self.read_line(worker), b"RUN " + job_id + b" 5 printf test\n")
+        worker.sendall(b"RESULT " + job_id + b" DONE 0 0\n")
+        self.wait_for(self.stdout, b"job " + job_id + b" finished: DONE 0\n")
         next_id = self.submit(worker)
         worker.sendall(b"RESULT " + next_id + b" DONE 0 0\n")
         self.wait_for(self.stdout, b"job " + next_id + b" finished: DONE 0\n")
@@ -293,7 +421,7 @@ class ServerResultsTest(unittest.TestCase):
                 ["cc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-pthread",
                  "-DTEAM_NUMBER=12", str(ROOT / "src/server.c"),
                  str(ROOT / "src/jobs.c"), str(ROOT / "src/net_utils.c"),
-                 "-o", executable], check=True,
+                 str(ROOT / "src/scheduler.c"), "-o", executable], check=True,
             )
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
@@ -343,11 +471,12 @@ class ServerResultsTest(unittest.TestCase):
         job_id = self.submit(worker)
         worker.sendall(b"RESULT " + job_id + b" ERROR 0 0\n")
         self.wait_for(self.stderr, b"job " + job_id + b" returned to QUEUED")
+        self.assertEqual(self.read_line(worker), b"RUN " + job_id + b" 5 printf test\n")
         self.assertEqual(self.request(b"STATUS " + job_id),
-                         (b"0 " + job_id + b" QUEUED\n", b""))
-        self.assertEqual(self.request(b"FETCH " + job_id),
-                         (b"1 " + job_id + b" NOT FINISHED\n", b""))
+                         (b"0 " + job_id + b" RUNNING\n", b""))
         self.assertFalse((Path(self.directory.name) / "out" / job_id.decode()).exists())
+        worker.sendall(b"RESULT " + job_id + b" DONE 0 0\n")
+        self.wait_for(self.stdout, b"job " + job_id + b" finished: DONE 0\n")
         next_id = self.submit(worker)
         worker.sendall(b"RESULT " + next_id + b" DONE 0 0\n")
         self.wait_for(self.stdout, b"job " + next_id + b" finished: DONE 0\n")
@@ -360,11 +489,14 @@ class ServerResultsTest(unittest.TestCase):
         path.mkdir()
         worker.sendall(b"RESULT " + job_id + b" DONE 0 3\nabc")
         self.wait_for(self.stderr, b"output could not be saved")
+        self.assertNotIn(b"job " + job_id + b" finished:", self.contents(self.stdout))
+        self.assertEqual(self.read_line(worker), b"RUN " + job_id + b" 5 printf test\n")
         self.assertEqual(self.request(b"STATUS " + job_id),
-                         (b"0 " + job_id + b" QUEUED\n", b""))
-        self.assertEqual(self.request(b"FETCH " + job_id),
-                         (b"1 " + job_id + b" NOT FINISHED\n", b""))
+                         (b"0 " + job_id + b" RUNNING\n", b""))
         self.assertEqual(list(path.parent.glob(".*")), [])
+        path.rmdir()
+        worker.sendall(b"RESULT " + job_id + b" DONE 0 3\nabc")
+        self.wait_for(self.stdout, b"job " + job_id + b" finished: DONE 0")
 
     def test_missing_or_truncated_output_returns_error_before_header(self):
         worker = self.worker()

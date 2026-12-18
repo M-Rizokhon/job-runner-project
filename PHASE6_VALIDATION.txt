@@ -42,3 +42,12 @@ M1 acceptance: eight sleep-2 submits returned in 0.011s; RUNNING visible
 
 Exit: 0
 
+
+MILESTONE 2: FIFO scheduler and stable worker identities
+Files: src/scheduler.c, src/scheduler.h, src/server.c, Makefile, tests/test_jobs.c, tests/test_server_results.py
+Commands: make all test_jobs CFLAGS='-Wall -Wextra -Werror'; ./test_jobs; python3 -B -m unittest discover -s tests -v
+Final output: jobs and scheduler tests passed; Ran 28 tests in 28.302s; OK
+M1 acceptance: eight sleep-2 submits returned in 0.007s; RUNNING visible
+M2 acceptance: K=1 three sleep-3 jobs finished in 9.132s; max sleepers=1
+Initial run exposed old fixture assumptions (14 failures, 1 error); fixtures corrected for FIFO redispatch.
+Real K=2 execution deferred to milestone 3; K=2 reservations verified with simulated workers.

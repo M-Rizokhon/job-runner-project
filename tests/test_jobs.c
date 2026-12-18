@@ -1,4 +1,5 @@
 #include "jobs.h"
+#include "scheduler.h"
 #include <assert.h>
 #include <errno.h>
 #include <inttypes.h>
@@ -141,6 +142,39 @@ int main(void)
                       maximum->id, maximum->timeout, maximum->command);
     assert(length > 0 && length < PROTOCOL_LINE_SIZE);
     jobs_destroy(&jobs);
-    puts("jobs tests passed");
+    jobs_init(&jobs);
+    Scheduler scheduler;
+    assert(scheduler_init(&scheduler) == 0);
+    Job *oldest = create_job(&jobs, "oldest", 1, 9);
+    Job *second = create_job(&jobs, "second", 1, 0);
+    Job *third = create_job(&jobs, "third", 1, 0);
+    Worker *one = scheduler_add_worker(&scheduler, 100, 1);
+    Worker *two = scheduler_add_worker(&scheduler, 101, 2);
+    assert(one && two && one->id != two->id);
+    Job *selected;
+    Worker *assigned;
+    assert(scheduler_reserve(&scheduler, &jobs, &selected, &assigned) == 1);
+    assert(selected == oldest && assigned == one && oldest->worker_id == one->id);
+    assert(scheduler_reserve(&scheduler, &jobs, &selected, &assigned) == 1);
+    assert(selected == second && assigned == two);
+    assert(scheduler_reserve(&scheduler, &jobs, &selected, &assigned) == 1);
+    assert(selected == third && assigned == two && two->running_jobs == 2);
+    assert(scheduler_reserve(&scheduler, &jobs, &selected, &assigned) == 0);
+    assert(set_state(oldest, JOB_STATE_QUEUED, NULL) == 0);
+    scheduler_release(&scheduler, one->id);
+    assert(scheduler_next_job(&jobs) == oldest);
+    int old_worker_id = one->id;
+    scheduler_remove_worker(&scheduler, old_worker_id);
+    Worker *replacement = scheduler_add_worker(&scheduler, 100, 1);
+    assert(replacement && replacement->id > old_worker_id);
+    assert(scheduler_find_worker(&scheduler, old_worker_id) == NULL);
+    assert(scheduler_reserve(&scheduler, &jobs, &selected, &assigned) == 1);
+    assert(selected == oldest && assigned == replacement);
+    for (int i = 2; i < MAX_WORKERS; i++)
+        assert(scheduler_add_worker(&scheduler, 100 + i, 1));
+    assert(scheduler_add_worker(&scheduler, 999, 1) == NULL && errno == ENOSPC);
+    scheduler_destroy(&scheduler);
+    jobs_destroy(&jobs);
+    puts("jobs and scheduler tests passed");
     return 0;
 }
