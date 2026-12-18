@@ -16,6 +16,7 @@
 #include "net_utils.h"
 #include "jobs.h"
 #include "scheduler.h"
+#include "persistence.h"
 #include "resources.h"
 #include <sys/time.h>
 #include <time.h>
@@ -658,6 +659,7 @@ int main(int argc, char *argv[])
         listen(server_fd, SOMAXCONN) == -1) {
         perror("server: bind/listen"); goto cleanup;
     }
+    if (persistence_open(&jobs) == -1) { perror("server: jobs.log"); goto cleanup; }
     started = 1;
     printf("server: listening on port %ld\n", port);
     exit_code = EXIT_SUCCESS;

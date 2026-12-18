@@ -5,10 +5,11 @@ THREAD_FLAGS = -pthread
 .PHONY: all test clean
 all: server worker client
 
-server: src/server.c src/scheduler.c src/scheduler.h src/jobs.c src/jobs.h src/net_utils.c src/net_utils.h src/config.h src/resources.c src/resources.h
+server: src/server.c src/scheduler.c src/scheduler.h src/jobs.c src/jobs.h src/net_utils.c src/net_utils.h src/config.h src/persistence.c src/persistence.h src/resources.c src/resources.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(THREAD_FLAGS) src/server.c \
 		src/scheduler.c \
 		src/jobs.c \
+		src/persistence.c \
 		src/resources.c \
 		src/net_utils.c $(LDFLAGS) $(LDLIBS) -o $@
 

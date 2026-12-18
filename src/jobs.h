@@ -85,6 +85,9 @@ int set_state(Job *job, JobState state,
 int set_state_at(Job *job, JobState state,
                  const JobStateData *data, time_t now);
 
+/* Phase 11: called before a job changes; -1 stops the change. */
+extern int (*jobs_save_change)(const Job *old, const Job *next);
+
 /* Total accumulated time spent in QUEUED state. */
 double job_waiting_seconds(const Job *job, time_t now);
 

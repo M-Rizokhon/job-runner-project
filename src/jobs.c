@@ -8,6 +8,8 @@
 _Static_assert(MAX_COMMAND + 256 < PROTOCOL_LINE_SIZE,
                "commands must fit RUN and submission journal lines");
 
+int (*jobs_save_change)(const Job *old, const Job *next);
+
 void jobs_init(Jobs *jobs)
 {
     *jobs = (Jobs){0};
@@ -178,6 +180,9 @@ int set_state_at(Job *job, JobState state,
      * Initial creation needs its SUBMIT record first;
      * replay must not append.
      */
+
+    if (jobs_save_change != NULL && jobs_save_change(job, &next) == -1)
+        return -1;
 
     *job = next;
     return 0;

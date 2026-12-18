@@ -26,7 +26,7 @@ class ServerResultsTest(unittest.TestCase):
              *EXTRA_CFLAGS,
              str(ROOT / "src/server.c"), str(ROOT / "src/scheduler.c"), str(ROOT / "src/jobs.c"),
              str(ROOT / "src/net_utils.c"),
-             str(ROOT / "src/resources.c"),
+             str(ROOT / "src/persistence.c"), str(ROOT / "src/resources.c"),
              "-o", cls.server],
             check=True,
         )
@@ -755,7 +755,7 @@ class ServerResultsTest(unittest.TestCase):
                  "-DTEAM_NUMBER=12", str(ROOT / "src/server.c"),
                  str(ROOT / "src/jobs.c"), str(ROOT / "src/net_utils.c"),
                  str(ROOT / "src/scheduler.c"),
-                 str(ROOT / "src/resources.c"), "-o", executable], check=True,
+                 str(ROOT / "src/persistence.c"), str(ROOT / "src/resources.c"), "-o", executable], check=True,
             )
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
