@@ -16,6 +16,127 @@ static void show(const Job *job, const char *status)
     puts(actual);
 }
 
+
+/* Phase 9: deterministic priority and aging tests. */
+static void test_priority_aging(void)
+{
+    Job low = {
+        .sequence = 1,
+        .priority = 0,
+        .ready_to_run = 1
+    };
+
+    Job high = {
+        .sequence = 2,
+        .priority = 9,
+        .ready_to_run = 1
+    };
+
+    Job *items[] = { &low, &high };
+
+    Jobs jobs = {
+        .items = items,
+        .count = 2,
+        .capacity = 2
+    };
+
+    /* Test 1: Higher priority wins among fresh jobs. */
+    assert(set_state_at(&low, JOB_STATE_QUEUED,
+                        NULL, 100) == 0);
+
+    assert(set_state_at(&high, JOB_STATE_QUEUED,
+                        NULL, 100) == 0);
+
+    assert(scheduler_next_job_at(&jobs, 100) == &high);
+
+    puts("PASS: Higher priority wins");
+
+    /* Test 2: Older low-priority job overtakes fresh high. */
+    high.submitted = 150;
+    high.queued_since = 150;
+
+    assert(scheduler_next_job_at(&jobs, 150) == &low);
+
+    puts("PASS: Aging prevents starvation");
+
+    /* Test 3: Equal effective priority uses FIFO. */
+    high.submitted = 145;
+    high.queued_since = 145;
+
+    assert(scheduler_next_job_at(&jobs, 145) == &low);
+
+    puts("PASS: Equal priority uses FIFO");
+
+    /* Test 4: Unready high-priority job is skipped. */
+    high.ready_to_run = 0;
+
+    assert(scheduler_next_job_at(&jobs, 145) == &low);
+
+    low.ready_to_run = 0;
+
+    assert(scheduler_next_job_at(&jobs, 145) == NULL);
+
+    low.ready_to_run = 1;
+    high.ready_to_run = 1;
+
+    low.queued_since = 200;
+    high.queued_since = 200;
+
+    high.ready_to_run = 0;
+
+    assert(scheduler_next_job_at(&jobs, 200) == &low);
+
+    puts("PASS: Unready jobs do not block ready jobs");
+
+    /* Test 5: Requeue preserves waiting time,
+     * excluding time spent RUNNING.
+     */
+    Job requeued = {
+        .sequence = 1,
+        .priority = 0,
+        .ready_to_run = 1
+    };
+
+    Job fresh = {
+        .sequence = 2,
+        .priority = 3,
+        .ready_to_run = 1
+    };
+
+    JobStateData running = { .worker_id = 1 };
+
+    assert(set_state_at(&requeued, JOB_STATE_QUEUED,
+                        NULL, 100) == 0);
+
+    assert(set_state_at(&requeued, JOB_STATE_RUNNING,
+                        &running, 110) == 0);
+
+    assert(requeued.queued_seconds == 10);
+
+    assert(job_waiting_seconds(&requeued, 200) == 10);
+
+    assert(set_state_at(&requeued, JOB_STATE_QUEUED,
+                        NULL, 200) == 0);
+
+    assert(set_state_at(&fresh, JOB_STATE_QUEUED,
+                        NULL, 200) == 0);
+
+    assert(job_waiting_seconds(&requeued, 200) == 10);
+    assert(job_waiting_seconds(&requeued, 205) == 15);
+
+    items[0] = &requeued;
+    items[1] = &fresh;
+
+    /* At 200: effective priorities 2 versus 3. */
+    assert(scheduler_next_job_at(&jobs, 200) == &fresh);
+
+    /* At 205: effective priorities 3 versus 4. */
+    assert(scheduler_next_job_at(&jobs, 205) == &fresh);
+
+    puts("PASS: Requeue excludes RUNNING time");
+}
+
+
 int main(void)
 {
     Jobs jobs;
@@ -154,9 +275,15 @@ int main(void)
     Job *selected;
     Worker *assigned;
     oldest->ready_to_run = 0;
+    assert(scheduler_next_job(&jobs) == second);
+    second->ready_to_run = 0;
+    assert(scheduler_next_job(&jobs) == third);
+    third->ready_to_run = 0;
     assert(scheduler_reserve(&scheduler, &jobs, &selected, &assigned) == 0);
     assert(one->running_jobs == 0 && two->running_jobs == 0);
     oldest->ready_to_run = 1;
+    second->ready_to_run = 1;
+    third->ready_to_run = 1;
     assert(scheduler_reserve(&scheduler, &jobs, &selected, &assigned) == 1);
     assert(selected == oldest && assigned == one && oldest->worker_id == one->id);
     assert(scheduler_reserve(&scheduler, &jobs, &selected, &assigned) == 1);
@@ -179,6 +306,7 @@ int main(void)
     assert(scheduler_add_worker(&scheduler, 999, 1) == NULL && errno == ENOSPC);
     scheduler_destroy(&scheduler);
     jobs_destroy(&jobs);
+    test_priority_aging();
     puts("jobs and scheduler tests passed");
     return 0;
 }
