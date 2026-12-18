@@ -14,7 +14,11 @@ typedef enum {
     JOB_STATE_CANCELLED
 } JobState;
 
-typedef enum { KILL_NONE, KILL_TIMEOUT, KILL_SIGNAL } KillReason;
+typedef enum {
+    KILL_NONE,
+    KILL_TIMEOUT,
+    KILL_SIGNAL
+} KillReason;
 
 typedef struct {
     char id[64];
@@ -25,15 +29,22 @@ typedef struct {
     JobState state;
     KillReason reason;
     int number;
-    int worker_id;              /* -1 unless assigned to a worker. */
-    int cancel_requested;       /* Protected by the server's table_lock. */
-    int ready_to_run;           /* SUBMIT acknowledgment attempted before dispatch. */
+
+    int worker_id;
+    int cancel_requested;
+    int ready_to_run;
+
     time_t submitted, started, finished;
-    size_t output_len;          /* Bytes live in out/<id>, not in this record. */
+
+    /* Phase 9: Priority aging bookkeeping. */
+    time_t queued_since;
+    double queued_seconds;
+
+    size_t output_len;
 } Job;
 
 typedef struct {
-    Job **items;                /* Each Job has a stable, separate allocation. */
+    Job **items;
     size_t count, capacity;
     uint64_t last_id;
 } Jobs;
@@ -45,23 +56,44 @@ typedef struct {
     size_t output_len;
 } JobStateData;
 
-/* No internal locking. Concurrent callers must hold their table mutex for all
- * table/record access, including status/serialization; set_state copies Job.
+/* No internal locking. Concurrent callers must hold their table mutex
+ * for all table/record access, including status and serialization.
  * Init/destroy run before/after connection threads, respectively.
  */
+
 void jobs_init(Jobs *jobs);
+
 void jobs_destroy(Jobs *jobs);
-/* Recovery must restore the largest issued sequence before accepting submits. */
+
+/* Recovery must restore the largest issued sequence. */
 int jobs_restore_counter(Jobs *jobs, uint64_t last_issued);
-Job *create_job(Jobs *jobs, const char *command, long timeout, int priority);
+
+Job *create_job(Jobs *jobs, const char *command,
+                long timeout, int priority);
+
 Job *find_job(const Jobs *jobs, const char *id);
+
 int job_finished(const Job *job);
-/* NULL data means no reason, number 0, no worker, and zero output bytes. */
-int set_state(Job *job, JobState state, const JobStateData *data);
-/* These return characters written (excluding NUL), or -1 with errno set. */
+
+/* NULL data means no reason, number 0,
+ * no worker, and zero output bytes.
+ */
+int set_state(Job *job, JobState state,
+              const JobStateData *data);
+
+/* State transition with a controlled timestamp for testing. */
+int set_state_at(Job *job, JobState state,
+                 const JobStateData *data, time_t now);
+
+/* Total accumulated time spent in QUEUED state. */
+double job_waiting_seconds(const Job *job, time_t now);
+
+/* Return characters written, or -1 with errno set. */
 int status_text(const Job *job, char *buf, size_t size);
-/* Journal record text excludes the newline; journal_append owns that delimiter. */
+
+/* Journal records exclude the newline. */
 int serialize_job(const Job *job, char *buf, size_t size);
+
 int serialize_state(const Job *job, char *buf, size_t size);
 
 #endif
