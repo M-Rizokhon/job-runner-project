@@ -276,6 +276,7 @@ int set_state(Job *job, JobState state, const JobStateData *data)
     next.number = value.number;
     next.worker_id = value.worker_id;
     next.output_len = value.output_len;
+    if (state != JOB_STATE_RUNNING) next.cancel_requested = 0;
     if (initial) next.submitted = now;
     if (state == JOB_STATE_RUNNING) next.started = now;
     if (state == JOB_STATE_QUEUED) next.started = 0;
@@ -336,6 +337,7 @@ Job *create_job(Jobs *jobs, const char *command, long timeout, int priority)
     memcpy(job->command, command, length + 1);
     job->timeout = timeout;
     job->priority = priority;
+    job->ready_to_run = 1;
     if (set_state(job, JOB_STATE_QUEUED, NULL) == -1) {
         free(job);
         return NULL;
@@ -473,6 +475,8 @@ typedef struct {
     KillReason reason;
     int number;
     int worker_id;              /* -1 unless assigned to a worker. */
+    int cancel_requested;       /* Protected by the server's table_lock. */
+    int ready_to_run;           /* SUBMIT acknowledgment attempted before dispatch. */
     time_t submitted, started, finished;
     size_t output_len;          /* Bytes live in out/<id>, not in this record. */
 } Job;
@@ -490,6 +494,10 @@ typedef struct {
     size_t output_len;
 } JobStateData;
 
+/* No internal locking. Concurrent callers must hold their table mutex for all
+ * table/record access, including status/serialization; set_state copies Job.
+ * Init/destroy run before/after connection threads, respectively.
+ */
 void jobs_init(Jobs *jobs);
 void jobs_destroy(Jobs *jobs);
 /* Recovery must restore the largest issued sequence before accepting submits. */
@@ -670,7 +678,7 @@ ssize_t read_line(int fd, char *buf, size_t maxlen)
 
 
 int connect_to(const char* host, int port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd == -1) return -1;
 
     struct sockaddr_in addr = {0};
@@ -834,96 +842,178 @@ enforced. One server worker connection is retained, with newcomers replacing it.
 
 runner.c:
 ```
+#define _GNU_SOURCE
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <poll.h>
+#include <time.h>
+#include <sys/prctl.h>
 #include "runner.h"
 
+extern char **environ;
 
-
-struct job_result run_job(const char* command) {
-    struct job_result res;
-    res.num = 0;   // 0 by default
-    res.kind = JOB_ERROR;
-    res.output_len = 0;
-
-    int fds[2];
-    if (pipe(fds) == -1) {
-        perror("pipe");
-        return res;
-    }
-
-    pid_t pid = fork();
-
-    if (pid < 0) {
-        perror("fork");
-        close(fds[0]);
-        close(fds[1]);
-        return res;
-    } else if (pid == 0) {
-        setpgid(0, 0);
-        if (dup2(fds[1], STDOUT_FILENO) == -1 || dup2(fds[1], STDERR_FILENO) == -1) {
-            perror("dup2");
-            _exit(127);
-        }
-        close(fds[0]);
-        close(fds[1]);   
-        execl("/bin/sh", "sh", "-c", command, (char*)NULL);
-
-        perror("execl");
-        _exit(127);
-    } else {
-        close(fds[1]);
-        char chunk[4096];
-        
-        for (;;) {
-            ssize_t n = read(fds[0], chunk, sizeof chunk);
-
-            if (n > 0) {
-                size_t room = sizeof res.output - res.output_len;
-                size_t take = (size_t)n < room ? (size_t)n : room;
-                memcpy(res.output + res.output_len, chunk, take);
-                res.output_len += take;
-            } else if (n == 0) {
-                break;
-            } else if (errno == EINTR) {
-                continue;
-            } else {
-                perror("read");
-                break;
-            }
-        }
-
-        close(fds[0]);
-
-
-
-
-        int status;
-        pid_t r;
-        do {
-            r = waitpid(pid, &status, 0);
-        } while (r < 0 && errno == EINTR);
-
-
-        if (r < 0) {
-            res.kind = JOB_ERROR;
-        } else if (WIFEXITED(status)) {
-            res.kind = JOB_DONE;
-            res.num = WEXITSTATUS(status);
-        } else if (WIFSIGNALED(status)) {
-            res.kind = JOB_KILLED_SIGNAL;
-            res.num = WTERMSIG(status);
-        }
-    }
-
-    return res;
-
+int runner_control_init(RunnerControl *control)
+{
+    control->pid = 0;
+    control->reason = RUN_STOP_NONE;
+    int error = pthread_mutex_init(&control->lock, NULL);
+    if (error) { errno = error; return -1; }
+    return 0;
 }
 
+void runner_control_destroy(RunnerControl *control)
+{
+    pthread_mutex_destroy(&control->lock);
+}
+
+void runner_request_stop(RunnerControl *control, RunnerStop reason)
+{
+    pthread_mutex_lock(&control->lock);
+    if (control->reason == RUN_STOP_NONE) control->reason = reason;
+    if (control->pid > 0) (void)kill(-control->pid, SIGKILL);
+    pthread_mutex_unlock(&control->lock);
+}
+
+static double monotonic_time(void)
+{
+    struct timespec value;
+    if (clock_gettime(CLOCK_MONOTONIC, &value) == -1) return -1;
+    return (double)value.tv_sec + (double)value.tv_nsec / 1000000000.0;
+}
+
+/* The sole fork site. The child uses only async-signal-safe operations before exec. */
+struct job_result run_job_controlled(const char *command, long timeout,
+                                     RunnerControl *provided)
+{
+    struct job_result result = { .kind = JOB_ERROR };
+    RunnerControl local;
+    RunnerControl *control = provided ? provided : &local;
+    if (!provided && runner_control_init(control) == -1) return result;
+    /* Adopt orphaned members of our job groups so killed shells leave no zombies. */
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1) == -1) goto finished;
+    int fds[2];
+    if (pipe2(fds, O_CLOEXEC) == -1) goto finished;
+    int flags = fcntl(fds[0], F_GETFL);
+    if (flags == -1 || fcntl(fds[0], F_SETFL, flags | O_NONBLOCK) == -1) {
+        close(fds[0]); close(fds[1]); goto finished;
+    }
+    double started = monotonic_time();
+    if (started < 0) { close(fds[0]); close(fds[1]); goto finished; }
+    pid_t parent = getpid();
+    pid_t pid = fork();
+    if (pid == -1) { close(fds[0]); close(fds[1]); goto finished; }
+    if (pid == 0) {
+        if (setpgid(0, 0) == -1 || prctl(PR_SET_PDEATHSIG, SIGKILL) == -1 ||
+            getppid() != parent) _exit(127);
+        sigset_t empty;
+        sigemptyset(&empty);
+        (void)sigprocmask(SIG_SETMASK, &empty, NULL);
+        if (dup2(fds[1], STDOUT_FILENO) == -1 || dup2(fds[1], STDERR_FILENO) == -1) {
+            static const char message[] = "runner: dup2 failed\n";
+            (void)write(STDERR_FILENO, message, sizeof message - 1);
+            _exit(127);
+        }
+        close(fds[0]); close(fds[1]);
+        char *const arguments[] = { "sh", "-c", (char *)command, NULL };
+        execve("/bin/sh", arguments, environ);
+        static const char message[] = "runner: exec failed\n";
+        (void)write(STDERR_FILENO, message, sizeof message - 1);
+        _exit(127);
+    }
+    (void)setpgid(pid, pid);
+    close(fds[1]);
+    pthread_mutex_lock(&control->lock);
+    control->pid = pid;
+    if (control->reason != RUN_STOP_NONE) (void)kill(-pid, SIGKILL);
+    pthread_mutex_unlock(&control->lock);
+
+    int eof = 0, exited = 0, io_error = 0;
+    double stop_started = -1;
+    while (!eof || !exited) {
+        double now = monotonic_time();
+        if (now < 0) {
+            io_error = 1;
+            runner_request_stop(control, RUN_STOP_ERROR);
+        } else if (timeout > 0 && now - started >= (double)timeout) {
+            runner_request_stop(control, RUN_STOP_TIMEOUT);
+        }
+        pthread_mutex_lock(&control->lock);
+        RunnerStop reason = control->reason;
+        pthread_mutex_unlock(&control->lock);
+        if (reason != RUN_STOP_NONE && stop_started < 0) stop_started = now;
+
+        /* Bound each drain pass so a continuously-writing job cannot hide its deadline. */
+        for (int reads = 0; !eof && reads < 32; reads++) {
+            char chunk[4096];
+            ssize_t n = read(fds[0], chunk, sizeof chunk);
+            if (n > 0) {
+                size_t room = sizeof result.output - result.output_len;
+                size_t take = (size_t)n < room ? (size_t)n : room;
+                memcpy(result.output + result.output_len, chunk, take);
+                result.output_len += take;
+            } else if (n == 0) eof = 1;
+            else if (errno == EINTR) continue;
+            else if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            else {
+                io_error = 1;
+                eof = 1;
+                runner_request_stop(control, RUN_STOP_ERROR);
+            }
+        }
+        siginfo_t info = {0};
+        /* WNOWAIT keeps the PID reserved until the group/output is finished. */
+        if (waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0)
+            exited = info.si_pid == pid;
+        else if (errno != EINTR) { io_error = 1; exited = 1; }
+        if (eof && exited) break;
+        /* Escaped descendants must not keep a killed job's pipe open forever. */
+        if (reason != RUN_STOP_NONE && stop_started >= 0 && now - stop_started >= 0.5)
+            eof = 1;
+        struct pollfd descriptor = { .fd = eof ? -1 : fds[0], .events = POLLIN };
+        if (poll(&descriptor, 1, 25) == -1 && errno != EINTR) {
+            io_error = 1;
+            runner_request_stop(control, RUN_STOP_ERROR);
+        }
+    }
+    close(fds[0]);
+    int status;
+    pthread_mutex_lock(&control->lock);
+    /* The leader is still waitable: its PID cannot be reused while we clean its group. */
+    if (exited && !io_error) (void)kill(-pid, SIGKILL);
+    pid_t waited;
+    do { waited = waitpid(pid, &status, 0); } while (waited == -1 && errno == EINTR);
+    control->pid = 0; /* Clear atomically with reap: cancellation cannot hit a reused PID. */
+    RunnerStop reason = control->reason;
+    pthread_mutex_unlock(&control->lock);
+    double reap_deadline = monotonic_time() + 0.5;
+    for (;;) {
+        int descendant_status;
+        pid_t descendant = waitpid(-pid, &descendant_status, WNOHANG);
+        if (descendant > 0 || (descendant == -1 && errno == EINTR)) continue;
+        if (descendant == -1 || monotonic_time() >= reap_deadline) break;
+        (void)poll(NULL, 0, 5);
+    }
+    if (reason == RUN_STOP_TIMEOUT) result.kind = JOB_KILLED_TIMEOUT;
+    else if (reason == RUN_STOP_CANCEL) result.kind = JOB_CANCELLED;
+    else if (reason == RUN_STOP_SIGNAL) { result.kind = JOB_KILLED_SIGNAL; result.num = SIGKILL; }
+    else if (reason == RUN_STOP_ERROR || waited == -1 || io_error) result.kind = JOB_ERROR;
+    else if (WIFEXITED(status)) { result.kind = JOB_DONE; result.num = WEXITSTATUS(status); }
+    else if (WIFSIGNALED(status)) { result.kind = JOB_KILLED_SIGNAL; result.num = WTERMSIG(status); }
+finished:
+    if (!provided) runner_control_destroy(control);
+    return result;
+}
+
+struct job_result run_job(const char *command)
+{
+    return run_job_controlled(command, 0, NULL);
+}
 
 void result_to_string(const struct job_result* res, char* buf, size_t size) {
     switch(res->kind) {
@@ -961,6 +1051,8 @@ runner.h:
 #define RUNNER_H
 
 #include <stddef.h>
+#include <pthread.h>
+#include <sys/types.h>
 
 #include "config.h"
 
@@ -974,6 +1066,22 @@ struct job_result {
 };
 
 struct job_result run_job(const char *command);
+typedef enum {
+    RUN_STOP_NONE, RUN_STOP_TIMEOUT, RUN_STOP_CANCEL, RUN_STOP_SIGNAL, RUN_STOP_ERROR
+} RunnerStop;
+
+typedef struct {
+    pthread_mutex_t lock;
+    pid_t pid;
+    RunnerStop reason;
+} RunnerControl;
+
+int runner_control_init(RunnerControl *control);
+void runner_control_destroy(RunnerControl *control);
+/* Records the reason before killing the process group; safe before fork too. */
+void runner_request_stop(RunnerControl *control, RunnerStop reason);
+struct job_result run_job_controlled(const char *command, long timeout,
+                                     RunnerControl *control);
 void result_to_string(const struct job_result *res, char *buf, size_t size);
 
 #endif
@@ -983,7 +1091,7 @@ void result_to_string(const struct job_result *res, char *buf, size_t size);
 
 server.c:
 ```
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -994,43 +1102,79 @@ server.c:
 #include <string.h>
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
+#include <poll.h>
+#include <signal.h>
 #include "net_utils.h"
 #include "jobs.h"
+#include "scheduler.h"
+#include <sys/time.h>
 
-static int worker_fd = -1;
-static int worker_k = 0;
+typedef struct Connection {
+    int fd;
+    struct Connection *next;
+} Connection;
+
+static Connection *connections;
+static size_t connection_count;
+static pthread_cond_t connections_changed = PTHREAD_COND_INITIALIZER;
+static volatile sig_atomic_t stop_requested;
+static int signal_pipe[2] = { -1, -1 };
 static Jobs jobs;
+static Scheduler scheduler;
+/* Serializes dispatch order without blocking other threads' table access. */
+static pthread_mutex_t dispatch_lock = PTHREAD_MUTEX_INITIALIZER;
+static void dispatch_pending(void);
+static int finish_cancelled_locked(Job *job);
+/* Protects jobs, all worker fields except send_lock, and dispatch reservations.
+ * Never hold this mutex across recv/read_line/read_exact or a FETCH file read.
+ * Job addresses remain stable until shutdown. Snapshot fields under the lock
+ * before I/O: even unchanged request fields are rewritten by set_state's commit.
+ */
+static pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void termination_signal(int signal_number)
+{
+    (void)signal_number;
+    int saved = errno;
+    stop_requested = 1;
+    if (signal_pipe[1] != -1) {
+        char byte = 1;
+        (void)write(signal_pipe[1], &byte, 1);
+    }
+    errno = saved;
+}
 
 static int reply(int fd, const char *text)
 {
     return send_all(fd, text, strlen(text));
 }
 
-static void disconnect_worker(void)
+/* Caller holds table_lock; the connection thread alone closes its original fd. */
+static void lose_worker(int id)
 {
-    if (worker_fd != -1) close(worker_fd);
-    worker_fd = -1;
-    worker_k = 0;
-}
-
-static void requeue(Job *job, const char *reason)
-{
-    if (job->state == JOB_STATE_RUNNING && set_state(job, JOB_STATE_QUEUED, NULL) == -1) {
-        perror("server: requeueing job");
-        return;
+    Worker *worker = scheduler_find_worker(&scheduler, id);
+    if (worker == NULL) return;
+    shutdown(worker->socket_fd, SHUT_RDWR);
+    scheduler_remove_worker(&scheduler, id);
+    for (size_t i = 0; i < jobs.count; i++) {
+        Job *job = jobs.items[i];
+        if (job->state == JOB_STATE_RUNNING && job->worker_id == id) {
+            if (job->cancel_requested && finish_cancelled_locked(job) == 0) continue;
+            if (set_state(job, JOB_STATE_QUEUED, NULL) == -1)
+                perror("server: requeueing job");
+            else fprintf(stderr, "server: job %s returned to QUEUED; worker disconnected\n", job->id);
+        }
     }
-    fprintf(stderr, "server: job %s returned to QUEUED; %s\n", job->id, reason);
 }
 
 /* Complete and sync a temporary file before publishing it as out/<id>. */
-static int write_output(const Job *job, const void *output, size_t length)
+static int prepare_output(const Job *job, const void *output, size_t length,
+                          char temporary[128])
 {
-    char path[128], temporary[128];
-    snprintf(path, sizeof path, "out/%s", job->id);
-    snprintf(temporary, sizeof temporary, "out/.%s.XXXXXX", job->id);
-    int fd = mkstemp(temporary);
+    snprintf(temporary, 128, "out/.%s.XXXXXX", job->id);
+    int fd = mkostemp(temporary, O_CLOEXEC);
     if (fd == -1) return -1;
-
     const char *bytes = output;
     size_t offset = 0;
     while (offset < length) {
@@ -1049,21 +1193,7 @@ static int write_output(const Job *job, const void *output, size_t length)
         errno = saved;
         return -1;
     }
-    if (rename(temporary, path) == -1) {
-        int saved = errno;
-        unlink(temporary);
-        errno = saved;
-        return -1;
-    }
-    /* Sync the directory entry as well as the file's contents. */
-    int directory = open("out", O_RDONLY);
-    if (directory == -1) return -1;
-    int synced = fsync(directory);
-    int sync_error = errno;
-    if (close(directory) == -1 && synced == 0) return -1;
-    errno = sync_error;
-    return synced;
-
+    return 0;
 failed:;
     int saved = errno;
     close(fd);
@@ -1072,21 +1202,52 @@ failed:;
     return -1;
 }
 
-static void receive_result(Job *job)
+/* Caller holds table_lock and has revalidated the job's worker assignment.
+ * Publishing under that lock prevents a stale attempt overwriting a newer result.
+ */
+static int publish_output(const Job *job, const char *temporary)
+{
+    char path[128];
+    snprintf(path, sizeof path, "out/%s", job->id);
+    if (rename(temporary, path) == -1) return -1;
+    int directory = open("out", O_RDONLY | O_CLOEXEC);
+    if (directory == -1) return -1;
+    int synced = fsync(directory), saved = errno;
+    if (close(directory) == -1 && synced == 0) return -1;
+    errno = saved;
+    return synced;
+}
+
+/* Caller holds table_lock. Used for queued cancellation or a lost worker.
+ * Even a cancellation with no bytes must publish an empty output file first.
+ */
+static int finish_cancelled_locked(Job *job)
+{
+    char temporary[128];
+    if (prepare_output(job, "", 0, temporary) == -1) return -1;
+    if (publish_output(job, temporary) == -1) {
+        int saved = errno;
+        unlink(temporary);
+        errno = saved;
+        return -1;
+    }
+    if (set_state(job, JOB_STATE_CANCELLED, NULL) == -1) return -1;
+    char text[128];
+    if (status_text(job, text, sizeof text) > 0)
+        printf("job %s finished: %s\n", job->id, strchr(text, ' ') + 1);
+    return 0;
+}
+
+/* Reads outside table_lock. One connection thread owns each RESULT stream. */
+static int receive_result(int fd, int worker_id)
 {
     char header[PROTOCOL_LINE_SIZE];
-    ssize_t n = read_line(worker_fd, header, sizeof header);
-    if (n <= 0) {
-        if (n == -1) perror("server: reading RESULT header");
-        else fprintf(stderr, "server: worker closed before RESULT\n");
-        goto lost_worker;
-    }
+    ssize_t n = read_line(fd, header, sizeof header);
+    if (n <= 0) return -1;
     if (memchr(header, '\0', (size_t)n) != NULL) goto bad_result;
     header[--n] = '\0';
     if (n > 0 && header[n - 1] == '\r') header[--n] = '\0';
-
-    char *fields[5];
-    char *cursor = header;
+    char *fields[5], *cursor = header;
     for (int i = 0; i < 5; i++) {
         fields[i] = cursor;
         char *space = strchr(cursor, ' ');
@@ -1094,110 +1255,132 @@ static void receive_result(Job *job)
             if (space == NULL) goto bad_result;
             *space = '\0';
             cursor = space + 1;
-        } else if (space != NULL) {
-            goto bad_result;
-        }
+        } else if (space != NULL) goto bad_result;
         if (fields[i][0] == '\0') goto bad_result;
     }
-    if (strcmp(fields[0], "RESULT") != 0 || strcmp(fields[1], job->id) != 0)
-        goto bad_result;
-
+    if (strcmp(fields[0], "RESULT") != 0) goto bad_result;
     long number, body_length;
     if (strspn(fields[3], "0123456789") != strlen(fields[3]) ||
         strspn(fields[4], "0123456789") != strlen(fields[4]) ||
         parse_long(fields[3], &number) == -1 || number < 0 || number > INT_MAX ||
         parse_long(fields[4], &body_length) == -1 ||
         body_length < 0 || body_length > JOB_OUTPUT_MAX) goto bad_result;
-
     JobState state;
     JobStateData result = { .worker_id = -1, .number = (int)number,
                            .output_len = (size_t)body_length };
-    if (strcmp(fields[2], "DONE") == 0 && number <= 255) {
-        state = JOB_STATE_DONE;
-    } else if (strcmp(fields[2], "TIMEOUT") == 0 && number == 0) {
+    if (strcmp(fields[2], "DONE") == 0 && number <= 255) state = JOB_STATE_DONE;
+    else if (strcmp(fields[2], "TIMEOUT") == 0 && number == 0) {
         state = JOB_STATE_KILLED;
         result.reason = KILL_TIMEOUT;
     } else if (strcmp(fields[2], "SIGNAL") == 0 && number > 0) {
         state = JOB_STATE_KILLED;
         result.reason = KILL_SIGNAL;
-    } else if (strcmp(fields[2], "CANCELLED") == 0 && number == 0) {
+    } else if (strcmp(fields[2], "CANCELLED") == 0 && number == 0)
         state = JOB_STATE_CANCELLED;
-    } else if (strcmp(fields[2], "ERROR") == 0 && number == 0) {
-        /* Internal worker failures are retryable, not a sixth job state. */
-        state = JOB_STATE_QUEUED;
-    } else {
-        goto bad_result;
-    }
+    else if (strcmp(fields[2], "ERROR") == 0 && number == 0) state = JOB_STATE_QUEUED;
+    else goto bad_result;
 
+    pthread_mutex_lock(&table_lock);
+    Job *job = find_job(&jobs, fields[1]);
+    int matches = job && job->state == JOB_STATE_RUNNING && job->worker_id == worker_id;
+    Job snapshot;
+    if (matches) snapshot = *job;
+    pthread_mutex_unlock(&table_lock);
     unsigned char output[JOB_OUTPUT_MAX];
-    if (body_length > 0) {
-        ssize_t received = read_exact(worker_fd, output, (size_t)body_length);
-        if (received != body_length) {
-            if (received == -1) perror("server: reading RESULT body");
-            else fprintf(stderr, "server: worker closed during RESULT body\n");
-            goto lost_worker;
-        }
+    if (body_length > 0 && read_exact(fd, output, (size_t)body_length) != body_length)
+        return -1;
+    if (!matches) {
+        fprintf(stderr, "server: ignoring unassigned RESULT from worker %d\n", worker_id);
+        return 0; /* Body was consumed, preserving the next header boundary. */
     }
-    if (state == JOB_STATE_QUEUED) {
-        requeue(job, "worker reported ERROR");
-        return;
-    }
-    if (write_output(job, output, (size_t)body_length) == -1) {
-        perror("server: saving output");
-        requeue(job, "output could not be saved");
-        return;
-    }
-    /* Output is completely written before publishing a terminal state. */
-    if (set_state(job, state, &result) == -1) {
-        perror("server: recording result state");
-        requeue(job, "result state could not be recorded");
-        return;
-    }
-    char status[128];
-    if (status_text(job, status, sizeof status) == -1) {
-        perror("server: formatting status");
-        return;
-    }
-    printf("job %s finished: %s\n", job->id, strchr(status, ' ') + 1);
-    fwrite(output, 1, job->output_len, stdout);
-    fflush(stdout);
-    return;
+    char temporary[128] = "";
+    int saved_output = prepare_output(&snapshot, output, (size_t)body_length, temporary) == 0;
+    if (state != JOB_STATE_QUEUED && !saved_output) perror("server: saving output");
 
+    char status[128] = "";
+    pthread_mutex_lock(&table_lock);
+    Worker *worker = scheduler_find_worker(&scheduler, worker_id);
+    if (worker && job->state == JOB_STATE_RUNNING && job->worker_id == worker_id) {
+        if (job->cancel_requested) {
+            state = JOB_STATE_CANCELLED;
+            result.reason = KILL_NONE;
+            result.number = 0;
+        }
+        if (state == JOB_STATE_QUEUED || !saved_output || publish_output(job, temporary) == -1) {
+            if (saved_output) perror("server: publishing output");
+            if (set_state(job, JOB_STATE_QUEUED, NULL) == -1) perror("server: requeueing job");
+            fprintf(stderr, "server: job %s returned to QUEUED; %s\n", job->id,
+                    state == JOB_STATE_QUEUED ? "worker reported ERROR" : "output could not be saved");
+        } else if (set_state(job, state, &result) == -1) {
+            perror("server: recording result state");
+            if (set_state(job, JOB_STATE_QUEUED, NULL) == -1) perror("server: requeueing job");
+        } else if (status_text(job, status, sizeof status) == -1) {
+            perror("server: formatting status");
+        }
+        scheduler_release(&scheduler, worker_id);
+    }
+    pthread_mutex_unlock(&table_lock);
+    if (temporary[0]) unlink(temporary);
+    if (status[0]) {
+        flockfile(stdout);
+        printf("job %s finished: %s\n", snapshot.id, strchr(status, ' ') + 1);
+        fwrite(output, 1, (size_t)body_length, stdout);
+        fflush(stdout);
+        funlockfile(stdout);
+    }
+    dispatch_pending();
+    return 0;
 bad_result:
-    fprintf(stderr, "server: malformed RESULT for job %s\n", job->id);
-lost_worker:
-    disconnect_worker();
-    requeue(job, "worker disconnected");
+    fprintf(stderr, "server: malformed RESULT from worker %d\n", worker_id);
+    return -1;
 }
 
-static void dispatch_job(Job *job)
+/* Called without table_lock after submit, registration, result, and worker loss.
+ * Reservations happen before RUN can be received; socket sends never hold table_lock.
+ */
+static void dispatch_pending(void)
 {
-    if (worker_fd == -1) {
-        printf("server: job %s queued: no worker connected\n", job->id);
-        return;
+    pthread_mutex_lock(&dispatch_lock);
+    for (;;) {
+        pthread_mutex_lock(&table_lock);
+        if (stop_requested) { pthread_mutex_unlock(&table_lock); break; }
+        Job *job;
+        Worker *worker;
+        int reserved = scheduler_reserve(&scheduler, &jobs, &job, &worker);
+        if (reserved <= 0) {
+            pthread_mutex_unlock(&table_lock);
+            if (reserved < 0) perror("server: reserving job");
+            break;
+        }
+        int id = worker->id;
+        int fd = fcntl(worker->socket_fd, F_DUPFD_CLOEXEC, 0);
+        if (fd == -1) {
+            lose_worker(id);
+            pthread_mutex_unlock(&table_lock);
+            continue;
+        }
+        char message[PROTOCOL_LINE_SIZE];
+        char job_id[64];
+        memcpy(job_id, job->id, sizeof job_id);
+        int length = snprintf(message, sizeof message, "RUN %s %ld %s\n",
+                              job->id, job->timeout, job->command);
+        pthread_mutex_unlock(&table_lock);
+        pthread_mutex_lock(&worker->send_lock);
+        pthread_mutex_lock(&table_lock);
+        int valid = scheduler_find_worker(&scheduler, id) != NULL &&
+                    job->state == JOB_STATE_RUNNING && job->worker_id == id;
+        pthread_mutex_unlock(&table_lock);
+        int sent = valid && length > 0 && (size_t)length < sizeof message &&
+                   send_all(fd, message, (size_t)length) == 0;
+        pthread_mutex_unlock(&worker->send_lock);
+        close(fd);
+        if (!sent) {
+            pthread_mutex_lock(&table_lock);
+            lose_worker(id);
+            pthread_mutex_unlock(&table_lock);
+        } else printf("server: job %s dispatched, worker=%d\n", job_id, id);
     }
-    char message[PROTOCOL_LINE_SIZE];
-    int length = snprintf(message, sizeof message, "RUN %s %ld %s\n",
-                          job->id, job->timeout, job->command);
-    if (length < 0 || (size_t)length >= sizeof message) {
-        fprintf(stderr, "server: job %s remains queued: RUN line too long\n", job->id);
-        return;
-    }
-    if (send_all(worker_fd, message, (size_t)length) == -1) {
-        perror("server: sending RUN");
-        disconnect_worker();
-        requeue(job, "worker disconnected");
-        return;
-    }
-    JobStateData assignment = { .worker_id = worker_fd };
-    if (set_state(job, JOB_STATE_RUNNING, &assignment) == -1) {
-        perror("server: assigning worker");
-        disconnect_worker();
-        return;
-    }
-    printf("server: job %s dispatched\n", job->id);
-    /* The concurrent-server phase will replace this blocking wait. */
-    receive_result(job);
+    pthread_mutex_unlock(&dispatch_lock);
 }
 
 static void handle_submit(int fd, char *rest)
@@ -1229,16 +1412,28 @@ static void handle_submit(int fd, char *rest)
         reply(fd, "4 ERR bad SUBMIT\n");
         return;
     }
+    char job_id[64];
+    pthread_mutex_lock(&table_lock);
     Job *job = create_job(&jobs, command, timeout, (int)priority);
+    if (job) {
+        job->ready_to_run = 0;
+        memcpy(job_id, job->id, sizeof job_id);
+    }
+    pthread_mutex_unlock(&table_lock);
     if (job == NULL) {
         perror("server: creating job");
         reply(fd, "4 ERR cannot create job\n");
         return;
     }
     char response[80];
-    snprintf(response, sizeof response, "0 %s\n", job->id);
+    snprintf(response, sizeof response, "0 %s\n", job_id);
     if (reply(fd, response) == -1) perror("server: replying to submitter");
-    dispatch_job(job);
+    pthread_mutex_lock(&table_lock);
+    job->ready_to_run = 1;
+    int no_worker = scheduler_next_worker(&scheduler) == NULL;
+    pthread_mutex_unlock(&table_lock);
+    if (no_worker) printf("server: job %s queued: no worker connected\n", job_id);
+    dispatch_pending();
 }
 
 /* Check request arity and bound/sanitize IDs before lookup or echoing. */
@@ -1276,57 +1471,61 @@ static int reply_id_message(int fd, int code, const char *id, const char *text)
 static void handle_status(int fd, const char *id)
 {
     if (!valid_id_argument(fd, id)) return;
+    char status[128], response[144];
+    pthread_mutex_lock(&table_lock);
     Job *job = find_job(&jobs, id);
+    int formatted = job ? status_text(job, status, sizeof status) : -1;
+    pthread_mutex_unlock(&table_lock);
     if (job == NULL) {
         reply_id_message(fd, 2, id, "UNKNOWN");
         return;
     }
-    char status[128], response[144];
-    if (status_text(job, status, sizeof status) == -1) {
+    if (formatted == -1) {
         reply(fd, "4 ERR cannot format status\n");
         return;
     }
     int n = snprintf(response, sizeof response, "0 %s\n", status);
-    if (n < 0 || (size_t)n >= sizeof response) {
-        reply(fd, "4 ERR response too long\n");
-        return;
-    }
-    reply(fd, response);
+    if (n < 0 || (size_t)n >= sizeof response) reply(fd, "4 ERR response too long\n");
+    else reply(fd, response);
 }
 
 static void handle_fetch(int fd, const char *id)
 {
     if (!valid_id_argument(fd, id)) return;
+    pthread_mutex_lock(&table_lock);
     Job *job = find_job(&jobs, id);
+    size_t output_len = job ? job->output_len : 0;
+    int finished = job_finished(job);
+    pthread_mutex_unlock(&table_lock);
     if (job == NULL) {
         reply_id_message(fd, 2, id, "UNKNOWN");
         return;
     }
     /* CANCELLED is terminal and may have captured output, including zero bytes. */
-    if (!job_finished(job)) {
-        reply_id_message(fd, 1, job->id, "NOT FINISHED");
+    if (!finished) {
+        reply_id_message(fd, 1, id, "NOT FINISHED");
         return;
     }
     char path[128];
-    snprintf(path, sizeof path, "out/%s", job->id);
-    int file = open(path, O_RDONLY | O_NONBLOCK);
+    snprintf(path, sizeof path, "out/%s", id);
+    int file = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     struct stat info;
     if (file == -1) goto unavailable;
     if (fstat(file, &info) == -1) goto unavailable_close;
     if (!S_ISREG(info.st_mode) || info.st_size < 0 ||
-        (uintmax_t)info.st_size != job->output_len) {
+        (uintmax_t)info.st_size != output_len) {
         errno = EIO;
         goto unavailable_close;
     }
     char header[80];
-    snprintf(header, sizeof header, "0 OUTPUT %zu\n", job->output_len);
+    snprintf(header, sizeof header, "0 OUTPUT %zu\n", output_len);
     if (reply(fd, header) == -1) {
         perror("server: sending FETCH header");
         close(file);
         return;
     }
     char chunk[4096];
-    size_t remaining = job->output_len;
+    size_t remaining = output_len;
     while (remaining > 0) {
         size_t wanted = remaining < sizeof chunk ? remaining : sizeof chunk;
         ssize_t n = read(file, chunk, wanted);
@@ -1354,7 +1553,62 @@ unavailable:
     reply(fd, "4 ERR output unavailable\n");
 }
 
-/* 1 transfers ownership of fd to worker_fd; otherwise main must close it. */
+static void handle_cancel(int fd, const char *id)
+{
+    if (!valid_id_argument(fd, id)) return;
+    /* RUN must be sent before CANCEL for a freshly reserved job. */
+    pthread_mutex_lock(&dispatch_lock);
+    pthread_mutex_lock(&table_lock);
+    Job *job = find_job(&jobs, id);
+    if (job == NULL || job_finished(job)) {
+        int code = job ? 1 : 2;
+        pthread_mutex_unlock(&table_lock);
+        pthread_mutex_unlock(&dispatch_lock);
+        reply_id_message(fd, code, id, job ? "ALREADY FINISHED" : "UNKNOWN");
+        return;
+    }
+    if (job->state == JOB_STATE_QUEUED) {
+        int completed = finish_cancelled_locked(job);
+        pthread_mutex_unlock(&table_lock);
+        pthread_mutex_unlock(&dispatch_lock);
+        if (completed == 0) reply_id_message(fd, 0, id, "CANCELLED");
+        else { perror("server: cancelling queued job"); reply(fd, "4 ERR cannot cancel\n"); }
+        dispatch_pending();
+        return;
+    }
+    int worker_id = job->worker_id;
+    Worker *worker = scheduler_find_worker(&scheduler, worker_id);
+    int socket_fd = worker ? fcntl(worker->socket_fd, F_DUPFD_CLOEXEC, 0) : -1;
+    if (socket_fd == -1) {
+        pthread_mutex_unlock(&table_lock);
+        pthread_mutex_unlock(&dispatch_lock);
+        reply(fd, "4 ERR worker unavailable\n");
+        return;
+    }
+    job->cancel_requested = 1;
+    pthread_mutex_unlock(&table_lock);
+    char message[80];
+    int length = snprintf(message, sizeof message, "CANCEL %s\n", id);
+    pthread_mutex_lock(&worker->send_lock);
+    int sent = send_all(socket_fd, message, (size_t)length);
+    pthread_mutex_unlock(&worker->send_lock);
+    close(socket_fd);
+    if (sent == -1) {
+        pthread_mutex_lock(&table_lock);
+        lose_worker(worker_id);
+        int cancelled = job->state == JOB_STATE_CANCELLED;
+        pthread_mutex_unlock(&table_lock);
+        pthread_mutex_unlock(&dispatch_lock);
+        if (cancelled) reply_id_message(fd, 0, id, "CANCELLED");
+        else reply(fd, "4 ERR cannot cancel\n");
+    } else {
+        pthread_mutex_unlock(&dispatch_lock);
+        reply_id_message(fd, 0, id, "CANCELLED");
+    }
+    dispatch_pending();
+}
+
+/* The detached connection thread owns fd, including a worker's RESULT loop. */
 static int handle_connection(int fd)
 {
     char line[PROTOCOL_LINE_SIZE];
@@ -1379,19 +1633,53 @@ static int handle_connection(int fd)
             reply(fd, "4 ERR bad K\n");
             return 0;
         }
-        /* This phase supports one worker; a newcomer replaces the old one. */
-        disconnect_worker();
-        worker_fd = fd;
-        worker_k = (int)k;
-        printf("server: worker connected, K=%d\n", worker_k);
-        return 1;
+        struct timeval send_timeout = { .tv_sec = 1 };
+        if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof send_timeout) == -1)
+            return 0;
+        pthread_mutex_lock(&table_lock);
+        Worker *worker = scheduler_add_worker(&scheduler, fd, (int)k);
+        int id = worker ? worker->id : -1;
+        pthread_mutex_unlock(&table_lock);
+        if (worker == NULL) {
+            reply(fd, "4 ERR too many workers\n");
+            return 0;
+        }
+        printf("server: worker connected, K=%ld\n", k);
+        dispatch_pending();
+        while (receive_result(fd, id) == 0) {}
+        pthread_mutex_lock(&table_lock);
+        lose_worker(id);
+        pthread_mutex_unlock(&table_lock);
+        dispatch_pending();
+        return 0;
     }
     if (strcmp(line, "SUBMIT") == 0) handle_submit(fd, rest);
     else if (strcmp(line, "STATUS") == 0) handle_status(fd, rest);
     else if (strcmp(line, "FETCH") == 0) handle_fetch(fd, rest);
-    else if (strcmp(line, "CANCEL") == 0) reply(fd, "4 ERR not implemented\n");
+    else if (strcmp(line, "CANCEL") == 0) handle_cancel(fd, rest);
     else reply(fd, "4 ERR unknown command\n");
     return 0;
+}
+
+static void release_connection(Connection *connection)
+{
+    pthread_mutex_lock(&table_lock);
+    Connection **link = &connections;
+    while (*link != connection) link = &(*link)->next;
+    *link = connection->next;
+    close(connection->fd);
+    free(connection);
+    connection_count--;
+    pthread_cond_broadcast(&connections_changed);
+    pthread_mutex_unlock(&table_lock);
+}
+
+static void *connection_thread(void *argument)
+{
+    Connection *connection = argument;
+    handle_connection(connection->fd);
+    release_connection(connection);
+    return NULL;
 }
 
 int main(int argc, char *argv[])
@@ -1412,16 +1700,27 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
     jobs_init(&jobs);
-    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (server_fd == -1) {
-        perror("socket");
+    if (scheduler_init(&scheduler) == -1) {
+        perror("server: scheduler_init");
         return EXIT_FAILURE;
     }
+    int server_fd = -1, attributes_ready = 0, started = 0;
+    int exit_code = EXIT_FAILURE;
+    pthread_attr_t attributes;
+    if (pipe2(signal_pipe, O_CLOEXEC | O_NONBLOCK) == -1) goto cleanup;
+    struct sigaction action = { .sa_handler = termination_signal };
+    sigemptyset(&action.sa_mask);
+    /* No SA_RESTART: the wakeup pipe also handles signals delivered to another thread. */
+    if (sigaction(SIGTERM, &action, NULL) == -1 || sigaction(SIGINT, &action, NULL) == -1)
+        goto cleanup;
+    if (pthread_attr_init(&attributes) != 0) goto cleanup;
+    attributes_ready = 1;
+    if (pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED) != 0) goto cleanup;
+    server_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (server_fd == -1) { perror("socket"); goto cleanup; }
     int opt = 1;
     if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof opt) == -1) {
-        perror("setsockopt");
-        close(server_fd);
-        return EXIT_FAILURE;
+        perror("setsockopt"); goto cleanup;
     }
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
@@ -1429,21 +1728,59 @@ int main(int argc, char *argv[])
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     if (bind(server_fd, (struct sockaddr *)&addr, sizeof addr) == -1 ||
         listen(server_fd, SOMAXCONN) == -1) {
-        perror("server: bind/listen");
-        close(server_fd);
-        return EXIT_FAILURE;
+        perror("server: bind/listen"); goto cleanup;
     }
+    started = 1;
     printf("server: listening on port %ld\n", port);
-    for (;;) {
-        int client_fd = accept(server_fd, NULL, NULL);
+    exit_code = EXIT_SUCCESS;
+    while (!stop_requested) {
+        struct pollfd descriptors[2] = {
+            { .fd = server_fd, .events = POLLIN },
+            { .fd = signal_pipe[0], .events = POLLIN }
+        };
+        if (poll(descriptors, 2, -1) == -1) {
+            if (errno == EINTR) continue;
+            perror("server: poll"); exit_code = EXIT_FAILURE; break;
+        }
+        if (stop_requested || descriptors[1].revents) break;
+        if (!(descriptors[0].revents & POLLIN)) continue;
+        int client_fd = accept4(server_fd, NULL, NULL, SOCK_CLOEXEC);
         if (client_fd == -1) {
-            if (errno == EINTR || errno == ECONNABORTED) continue;
+            if (errno == EINTR || errno == ECONNABORTED || errno == EAGAIN) continue;
             perror("accept");
-            sleep(1);
+            (void)poll(NULL, 0, 50);
             continue;
         }
-        if (!handle_connection(client_fd)) close(client_fd);
+        Connection *connection = malloc(sizeof *connection);
+        if (!connection) { close(client_fd); continue; }
+        connection->fd = client_fd;
+        pthread_mutex_lock(&table_lock);
+        connection->next = connections;
+        connections = connection;
+        connection_count++;
+        pthread_mutex_unlock(&table_lock);
+        pthread_t thread;
+        int error = pthread_create(&thread, &attributes, connection_thread, connection);
+        if (error) {
+            fprintf(stderr, "server: pthread_create: %s\n", strerror(error));
+            release_connection(connection);
+        }
     }
+cleanup:
+    stop_requested = 1;
+    if (started) printf("server: shutting down\n");
+    if (server_fd != -1) close(server_fd);
+    pthread_mutex_lock(&table_lock);
+    for (Connection *connection = connections; connection; connection = connection->next)
+        shutdown(connection->fd, SHUT_RDWR);
+    while (connection_count > 0) pthread_cond_wait(&connections_changed, &table_lock);
+    pthread_mutex_unlock(&table_lock);
+    if (attributes_ready) pthread_attr_destroy(&attributes);
+    scheduler_destroy(&scheduler);
+    jobs_destroy(&jobs);
+    if (signal_pipe[0] != -1) close(signal_pipe[0]);
+    if (signal_pipe[1] != -1) close(signal_pipe[1]);
+    return exit_code;
 }
 ```
 
@@ -1482,6 +1819,7 @@ int main(int argc, char* argv[]) {
 
 worker.c:
 ```
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <limits.h>
@@ -1489,6 +1827,13 @@ worker.c:
 #include <unistd.h>
 #include <string.h>
 #include "runner.h"
+#include <pthread.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <signal.h>
+#include <poll.h>
+#include <fcntl.h>
+#include <errno.h>
 
 /*
  * Parse the portion after "RUN ".
@@ -1562,165 +1907,397 @@ static const char *protocol_kind(enum job_kind kind)
     return NULL;
 }
 
-int main(int argc, char* argv[]) {  
-    setvbuf(stdout, NULL, _IOLBF, 0);
+typedef struct Task {
+    char id[64];
+    char command[MAX_COMMAND + 1];
+    long timeout;
+    int executing;
+    RunnerControl control;
+    struct Task *next;
+} Task;
 
-    if (argc != 3 && argc != 4) {
-        fprintf(stderr, "Usage: %s <host> <port> [K]\n", argv[0]);
-        return EXIT_FAILURE;
+static pthread_mutex_t tasks_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t tasks_changed = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t send_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_attr_t task_attributes;
+static Task *tasks;
+static int running_jobs, task_count, capacity, stopping;
+static int server_fd = -1;
+static volatile sig_atomic_t stop_requested;
+static int signal_pipe[2] = { -1, -1 };
+
+static void termination_signal(int signal_number)
+{
+    (void)signal_number;
+    int saved = errno;
+    stop_requested = 1;
+    if (signal_pipe[1] != -1) {
+        char byte = 1;
+        (void)write(signal_pipe[1], &byte, 1);
     }
+    errno = saved;
+}
 
-    const char* host = argv[1];
-
-    long port_value;
-    long k_value = 1;
-
-    if (parse_long(argv[2], &port_value) != 0 ||
-        port_value < 1 || port_value > 65535 || 
-        (argc == 4 && (parse_long(argv[3], &k_value) != 0 ||
-        k_value < 1 || k_value > MAX_WORKER_K))) {
-        
-        fprintf(stderr, "Usage: %s <host> <port> [K]\n", argv[0]);
-        return EXIT_FAILURE;
-    }
-
-    int port = (int)port_value;
-    int k = (int)k_value;
-
-    int worker_fd = connect_to(host, port);
-    if (worker_fd == -1) {
-        perror("worker: connect");
-        return EXIT_FAILURE;
-    }
-
-
-    char hello[64];
-    int len = snprintf(hello, sizeof hello, "WORKER %d\n", k);
-    
-    if (len < 0 || (size_t)len >= sizeof hello) {
-        fprintf(stderr, "worker: failed to format hello\n");
-        close(worker_fd);
-        return EXIT_FAILURE;
-    }
-
-    if (send_all(worker_fd, hello, (size_t)len) == -1) {
-        perror("worker: send_all");
-        close(worker_fd);
-        return EXIT_FAILURE;
-    }
-
-    printf("worker: connected to %s:%d, K=%d\n", host, port, k);
-    
-    
-    char line[PROTOCOL_LINE_SIZE];
-
-    for (;;) {
-        ssize_t n = read_line(worker_fd, line, sizeof line);
-
+/* A signal must interrupt even a peer stalled in the middle of a header. */
+static ssize_t read_server_line(char *line, size_t size)
+{
+    size_t used = 0;
+    while (used < size - 1) {
+        if (stop_requested) return -2;
+        struct pollfd descriptors[2] = {
+            { .fd = server_fd, .events = POLLIN },
+            { .fd = signal_pipe[0], .events = POLLIN }
+        };
+        int ready = poll(descriptors, 2, -1);
+        if (ready == -1) { if (errno == EINTR) continue; return -1; }
+        if (stop_requested || descriptors[1].revents) return -2;
+        char byte;
+        ssize_t n = recv(server_fd, &byte, 1, MSG_DONTWAIT);
+        if (n == -1 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (n == -1) return -1;
         if (n == 0) {
-            printf("worker: server closed the connection\n");
-            close(worker_fd);
-            return EXIT_SUCCESS;
+            if (used == 0) return 0;
+            errno = ECONNRESET;
+            return -1;
         }
+        line[used++] = byte;
+        if (byte == '\n') { line[used] = '\0'; return (ssize_t)used; }
+    }
+    errno = EMSGSIZE;
+    return -1;
+}
 
-        if (n == -1) {
-            perror("worker: read_line");
-            close(worker_fd);
-            return EXIT_FAILURE;
+/* Covers the whole frame: no other thread can interleave header/body bytes. */
+static int send_result(const char *id, const struct job_result *result)
+{
+    const char *kind = protocol_kind(result->kind);
+    size_t length = result->output_len;
+    if (kind == NULL || length > JOB_OUTPUT_MAX) return -1;
+    int number = (result->kind == JOB_DONE || result->kind == JOB_KILLED_SIGNAL)
+                 ? result->num : 0;
+    char header[256];
+    int n = snprintf(header, sizeof header, "RESULT %s %s %d %zu\n",
+                     id, kind, number, length);
+    if (n < 0 || (size_t)n >= sizeof header) return -1;
+    pthread_mutex_lock(&send_lock);
+    int sent = send_all(server_fd, header, (size_t)n);
+    if (sent == 0 && length > 0) sent = send_all(server_fd, result->output, length);
+    pthread_mutex_unlock(&send_lock);
+    if (sent == -1) shutdown(server_fd, SHUT_RDWR);
+    return sent;
+}
+
+static void *execute_task(void *argument)
+{
+    Task *task = argument;
+    struct job_result result = run_job_controlled(task->command, task->timeout, &task->control);
+    pthread_mutex_lock(&tasks_lock);
+    task->executing = 0;
+    running_jobs--; /* Free capacity before the server can receive RESULT. */
+    pthread_mutex_unlock(&tasks_lock);
+    if (send_result(task->id, &result) == -1) perror("worker: sending RESULT");
+    pthread_mutex_lock(&tasks_lock);
+    Task **link = &tasks;
+    while (*link != task) link = &(*link)->next;
+    *link = task->next;
+    runner_control_destroy(&task->control);
+    free(task);
+    task_count--;
+    pthread_cond_broadcast(&tasks_changed);
+    pthread_mutex_unlock(&tasks_lock);
+    return NULL;
+}
+
+static void start_task(const char *id, long timeout, const char *command)
+{
+    Task *task = calloc(1, sizeof *task);
+    if (task == NULL) {
+        struct job_result result = { .kind = JOB_ERROR };
+        send_result(id, &result);
+        return;
+    }
+    if (runner_control_init(&task->control) == -1) {
+        free(task);
+        struct job_result result = { .kind = JOB_ERROR };
+        send_result(id, &result);
+        return;
+    }
+    memcpy(task->id, id, strlen(id) + 1);
+    memcpy(task->command, command, strlen(command) + 1);
+    task->timeout = timeout;
+    task->executing = 1;
+    pthread_mutex_lock(&tasks_lock);
+    int duplicate = 0;
+    for (Task *current = tasks; current; current = current->next)
+        if (current->executing && strcmp(current->id, id) == 0) duplicate = 1;
+    if (stopping || running_jobs >= capacity || duplicate) {
+        pthread_mutex_unlock(&tasks_lock);
+        fprintf(stderr, "worker: rejecting duplicate or excess RUN\n");
+        runner_control_destroy(&task->control);
+        free(task);
+        return;
+    }
+    task->next = tasks;
+    tasks = task;
+    running_jobs++;
+    task_count++;
+    pthread_t thread;
+    int error = pthread_create(&thread, &task_attributes, execute_task, task);
+    if (error != 0) {
+        tasks = task->next;
+        running_jobs--;
+        task_count--;
+        pthread_mutex_unlock(&tasks_lock);
+        runner_control_destroy(&task->control);
+        free(task);
+        fprintf(stderr, "worker: pthread_create: %s\n", strerror(error));
+        struct job_result result = { .kind = JOB_ERROR };
+        send_result(id, &result);
+        return;
+    }
+    pthread_mutex_unlock(&tasks_lock);
+}
+
+int main(int argc, char *argv[])
+{
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    int exit_code = EXIT_FAILURE, attributes_ready = 0;
+    if (pipe2(signal_pipe, O_CLOEXEC | O_NONBLOCK) == -1) return EXIT_FAILURE;
+    struct sigaction action = { .sa_handler = termination_signal };
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGTERM, &action, NULL) == -1 || sigaction(SIGINT, &action, NULL) == -1)
+        goto cleanup;
+    long port, k = 1;
+    if ((argc != 3 && argc != 4) || parse_long(argv[2], &port) == -1 ||
+        port < 1 || port > 65535 ||
+        (argc == 4 && (parse_long(argv[3], &k) == -1 || k < 1 || k > MAX_WORKER_K))) {
+        fprintf(stderr, "Usage: %s <host> <port> [K]\n", argv[0]);
+        goto cleanup;
+    }
+    capacity = (int)k;
+    if (pthread_attr_init(&task_attributes) != 0) goto cleanup;
+    attributes_ready = 1;
+    if (pthread_attr_setdetachstate(&task_attributes, PTHREAD_CREATE_DETACHED) != 0)
+        goto cleanup;
+    server_fd = connect_to(argv[1], (int)port);
+    if (server_fd == -1) {
+        perror("worker: connect");
+        goto cleanup;
+    }
+    struct timeval timeout = { .tv_sec = 1 };
+    if (setsockopt(server_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout) == -1) {
+        goto cleanup;
+    }
+    char hello[64];
+    int length = snprintf(hello, sizeof hello, "WORKER %d\n", capacity);
+    if (length < 0 || (size_t)length >= sizeof hello ||
+        send_all(server_fd, hello, (size_t)length) == -1) {
+        perror("worker: hello");
+        goto cleanup;
+    }
+    printf("worker: connected to %s:%ld, K=%d\n", argv[1], port, capacity);
+    exit_code = EXIT_SUCCESS;
+    char line[PROTOCOL_LINE_SIZE];
+    for (;;) {
+        ssize_t n = read_server_line(line, sizeof line);
+        if (n <= 0) {
+            if (n == -2) printf("worker: shutting down\n");
+            else if (n == -1) { perror("worker: read_line"); exit_code = EXIT_FAILURE; }
+            else printf("worker: server closed the connection\n");
+            break;
         }
-
-        /* Reject embedded NUL bytes in a text protocol line. */
         if (memchr(line, '\0', (size_t)n) != NULL) {
             fprintf(stderr, "worker: malformed line\n");
             continue;
         }
-
-        /* Strip '\n' and an optional preceding '\r'. */
         line[--n] = '\0';
-
-        if (n > 0 && line[n - 1] == '\r') {
-            line[--n] = '\0';
-        }
-
-        /* Separate the protocol word from its arguments. */
+        if (n > 0 && line[n - 1] == '\r') line[--n] = '\0';
         char *rest = strchr(line, ' ');
-
-        if (rest != NULL) {
-            *rest = '\0';
-            rest++;
-        }
-
-        /* Ignore unknown protocol words for this phase. */
-        if (strcmp(line, "RUN") != 0) {
+        if (rest) *rest++ = '\0';
+        if (strcmp(line, "CANCEL") == 0) {
+            pthread_mutex_lock(&tasks_lock);
+            for (Task *task = tasks; task; task = task->next)
+                if (rest && task->executing && strcmp(task->id, rest) == 0)
+                    runner_request_stop(&task->control, RUN_STOP_CANCEL);
+            pthread_mutex_unlock(&tasks_lock);
             continue;
         }
-
-        char *id;
-        char *command;
-        long timeout;
-
-        if (parse_run(rest, &id, &timeout, &command) == -1) {
+        if (strcmp(line, "RUN") != 0) continue;
+        char *id, *command;
+        long job_timeout;
+        if (parse_run(rest, &id, &job_timeout, &command) == -1) {
             fprintf(stderr, "worker: malformed RUN line\n");
             continue;
         }
-
-        /*
-         * TODO: enforce timeout when timeout support is implemented.
-         * For now, run_job runs synchronously without a time limit.
-         */
-        (void)timeout;
-
-        /*
-         * One local result for this iteration.
-         * Do not pass this large structure to helpers by value.
-         */
-        struct job_result res = run_job(command);
-
-        const char *kind = protocol_kind(res.kind);
-
-        if (kind == NULL || res.output_len > sizeof res.output) {
-            fprintf(stderr, "worker: invalid job result\n");
-            close(worker_fd);
-            return EXIT_FAILURE;
-        }
-
-        /* Other result kinds use 0 for the numeric field. */
-        int num = 0;
-
-        if (res.kind == JOB_DONE || res.kind == JOB_KILLED_SIGNAL) {
-            num = res.num;
-        }
-
-        char header[256];
-        int length = snprintf(header, sizeof header,
-                              "RESULT %s %s %d %zu\n",
-                              id, kind, num, res.output_len);
-
-        if (length < 0 || (size_t)length >= sizeof header) {
-            fprintf(stderr, "worker: RESULT header too long\n");
-            close(worker_fd);
-            return EXIT_FAILURE;
-        }
-
-        if (send_all(worker_fd, header, (size_t)length) == -1) {
-            perror("worker: sending RESULT header");
-            close(worker_fd);
-            return EXIT_FAILURE;
-        }
-
-        if (res.output_len > 0 &&
-            send_all(worker_fd, res.output, res.output_len) == -1) {
-            perror("worker: sending RESULT body");
-            close(worker_fd);
-            return EXIT_FAILURE;
-        }
-
-        /* No extra newline: the body is exactly output_len bytes. */
+        start_task(id, job_timeout, command);
     }
+    pthread_mutex_lock(&tasks_lock);
+    stopping = 1;
+    for (Task *task = tasks; task; task = task->next)
+        if (task->executing) runner_request_stop(&task->control, RUN_STOP_SIGNAL);
+    while (task_count > 0) pthread_cond_wait(&tasks_changed, &tasks_lock);
+    pthread_mutex_unlock(&tasks_lock);
+cleanup:
+    if (server_fd != -1) close(server_fd);
+    if (attributes_ready) pthread_attr_destroy(&task_attributes);
+    close(signal_pipe[0]);
+    close(signal_pipe[1]);
+    return exit_code;
+}
+```
+
+
+
+scheduler.c:
+```
+#include "scheduler.h"
+#include <errno.h>
+#include <limits.h>
+#include <string.h>
+
+int scheduler_init(Scheduler *scheduler)
+{
+    memset(scheduler, 0, sizeof *scheduler);
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        scheduler->workers[i].socket_fd = -1;
+        int error = pthread_mutex_init(&scheduler->workers[i].send_lock, NULL);
+        if (error != 0) {
+            while (i > 0) pthread_mutex_destroy(&scheduler->workers[--i].send_lock);
+            errno = error;
+            return -1;
+        }
+    }
+    return 0;
 }
 
+void scheduler_destroy(Scheduler *scheduler)
+{
+    for (int i = 0; i < MAX_WORKERS; i++)
+        pthread_mutex_destroy(&scheduler->workers[i].send_lock);
+}
+
+Worker *scheduler_find_worker(Scheduler *scheduler, int id)
+{
+    for (int i = 0; i < MAX_WORKERS; i++)
+        if (scheduler->workers[i].connected && scheduler->workers[i].id == id)
+            return &scheduler->workers[i];
+    return NULL;
+}
+
+Worker *scheduler_add_worker(Scheduler *scheduler, int fd, int capacity)
+{
+    if (fd < 0 || capacity < 1 || capacity > MAX_WORKER_K) {
+        errno = EINVAL;
+        return NULL;
+    }
+    if (scheduler->last_worker_id == INT_MAX) {
+        errno = EOVERFLOW;
+        return NULL;
+    }
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        Worker *worker = &scheduler->workers[i];
+        if (worker->connected) continue;
+        worker->id = ++scheduler->last_worker_id;
+        worker->socket_fd = fd;
+        worker->capacity = capacity;
+        worker->running_jobs = 0;
+        worker->connected = 1;
+        return worker;
+    }
+    errno = ENOSPC;
+    return NULL;
+}
+
+void scheduler_remove_worker(Scheduler *scheduler, int id)
+{
+    Worker *worker = scheduler_find_worker(scheduler, id);
+    if (worker == NULL) return;
+    worker->connected = 0;
+    worker->socket_fd = -1;
+    worker->running_jobs = 0;
+}
+
+Job *scheduler_next_job(const Jobs *jobs)
+{
+    Job *next = NULL;
+    for (size_t i = 0; i < jobs->count; i++) {
+        Job *job = jobs->items[i];
+        if (job->state == JOB_STATE_QUEUED &&
+            (next == NULL || job->sequence < next->sequence)) next = job;
+    }
+    return next;
+}
+
+Worker *scheduler_next_worker(Scheduler *scheduler)
+{
+    Worker *next = NULL;
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        Worker *worker = &scheduler->workers[i];
+        if (!worker->connected || worker->running_jobs >= worker->capacity) continue;
+        if (next == NULL || worker->running_jobs < next->running_jobs ||
+            (worker->running_jobs == next->running_jobs && worker->id < next->id))
+            next = worker;
+    }
+    return next;
+}
+
+int scheduler_reserve(Scheduler *scheduler, Jobs *jobs, Job **job, Worker **worker)
+{
+    *job = scheduler_next_job(jobs);
+    *worker = scheduler_next_worker(scheduler);
+    if (*job == NULL || *worker == NULL || !(*job)->ready_to_run) return 0;
+    (*worker)->running_jobs++;
+    JobStateData assignment = { .worker_id = (*worker)->id };
+    if (set_state(*job, JOB_STATE_RUNNING, &assignment) == -1) {
+        (*worker)->running_jobs--;
+        return -1;
+    }
+    return 1;
+}
+
+void scheduler_release(Scheduler *scheduler, int worker_id)
+{
+    Worker *worker = scheduler_find_worker(scheduler, worker_id);
+    if (worker && worker->running_jobs > 0) worker->running_jobs--;
+}
+```
 
 
 
+scheduler.h:
+```
+#ifndef SCHEDULER_H
+#define SCHEDULER_H
 
+#include <pthread.h>
+#include "jobs.h"
+
+#define MAX_WORKERS 32
+
+typedef struct {
+    int id, socket_fd, capacity, running_jobs, connected;
+    pthread_mutex_t send_lock;
+} Worker;
+
+typedef struct {
+    Worker workers[MAX_WORKERS];
+    int last_worker_id;
+} Scheduler;
+
+/* Init/destroy before/after all connection threads. Every other call requires
+ * the server's table_lock. send_lock covers socket writes, outside table_lock.
+ * Entries never move; IDs never repeat even when a disconnected slot is reused.
+ */
+int scheduler_init(Scheduler *scheduler);
+void scheduler_destroy(Scheduler *scheduler);
+Worker *scheduler_add_worker(Scheduler *scheduler, int fd, int capacity);
+Worker *scheduler_find_worker(Scheduler *scheduler, int id);
+void scheduler_remove_worker(Scheduler *scheduler, int id);
+Job *scheduler_next_job(const Jobs *jobs);
+Worker *scheduler_next_worker(Scheduler *scheduler);
+/* 1: slot reserved and job RUNNING; 0: no pair; -1: transition failed. */
+int scheduler_reserve(Scheduler *scheduler, Jobs *jobs, Job **job, Worker **worker);
+void scheduler_release(Scheduler *scheduler, int worker_id);
+
+#endif
 ```

@@ -1,6 +1,8 @@
 """Client framing and exit-code checks against a tiny scripted TCP peer."""
 
 from pathlib import Path
+import os
+import shlex
 import socket
 import subprocess
 import tempfile
@@ -9,6 +11,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+EXTRA_CFLAGS = shlex.split(os.environ.get("JOB_RUNNER_TEST_CFLAGS", ""))
 
 
 class ClientTest(unittest.TestCase):
@@ -19,6 +22,7 @@ class ClientTest(unittest.TestCase):
         cls.client = str(Path(cls.build.name) / "client")
         subprocess.run(
             ["cc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+             *EXTRA_CFLAGS,
              str(ROOT / "src/client.c"), str(ROOT / "src/net_utils.c"),
              "-o", cls.client], check=True,
         )

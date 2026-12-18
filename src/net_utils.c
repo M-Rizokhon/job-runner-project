@@ -156,7 +156,7 @@ ssize_t read_line(int fd, char *buf, size_t maxlen)
 
 
 int connect_to(const char* host, int port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd == -1) return -1;
 
     struct sockaddr_in addr = {0};

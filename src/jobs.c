@@ -95,6 +95,7 @@ int set_state(Job *job, JobState state, const JobStateData *data)
     next.number = value.number;
     next.worker_id = value.worker_id;
     next.output_len = value.output_len;
+    if (state != JOB_STATE_RUNNING) next.cancel_requested = 0;
     if (initial) next.submitted = now;
     if (state == JOB_STATE_RUNNING) next.started = now;
     if (state == JOB_STATE_QUEUED) next.started = 0;
@@ -155,6 +156,7 @@ Job *create_job(Jobs *jobs, const char *command, long timeout, int priority)
     memcpy(job->command, command, length + 1);
     job->timeout = timeout;
     job->priority = priority;
+    job->ready_to_run = 1;
     if (set_state(job, JOB_STATE_QUEUED, NULL) == -1) {
         free(job);
         return NULL;
